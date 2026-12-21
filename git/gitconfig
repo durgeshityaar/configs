@@ -1,0 +1,21 @@
+[credential "https://github.com"]
+	helper = 
+	helper = !/home/linuxbrew/.linuxbrew/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !/home/linuxbrew/.linuxbrew/bin/gh auth git-credential
+[user]
+	name = Durgesh Chandrakar
+	email = you@example.com
+	signingkey = /home/durgeshchandrakar/.ssh/id_ed25519_signing.pub
+[signing]
+	opAccount = your-account.1password.com
+[gpg]
+	format = ssh
+[gpg "ssh"]
+	program = /home/durgeshchandrakar/.local/bin/git-signing-unlock
+	allowedSignersFile = /home/durgeshchandrakar/.config/git/allowed_signers
+[commit]
+	gpgsign = true
+[tag]
+	gpgsign = true

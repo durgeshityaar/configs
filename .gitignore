@@ -1,14 +1,5 @@
-# ignore everything, then allowlist only what we want tracked
-/*
-
-!/zsh/
-!/ghostty/
-!/tmux/
-!/nvim/
-!/starship.toml
-!/.gitignore
-!README.md
-
-# bulky, regenerable 
-/tmux/.tmux/
-/zsh/.zcompdump*
+tmux/plugins/
+nvim/lazy-lock.json.bak
+nushell/history.txt
+gh/hosts.yml
+.DS_Store
