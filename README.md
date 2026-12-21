@@ -10,6 +10,9 @@ shell/          shell, prompt and shell helpers
   atuin/          Atuin shell history
   television/     television fuzzy finder + channels
 tmux/           terminal multiplexer (prefix C-a, TPM plugins)
+  workmux/        workmux: git worktree + tmux window per agent
+terminal/
+  ghostty/        Ghostty terminal
 nvim/           Neovim (NvChad + lazy.nvim)
 git/            Git, SSH commit signing via 1Password
   gh/             GitHub CLI
@@ -24,6 +27,8 @@ git/            Git, SSH commit signing via 1Password
 | `shell/atuin/` | `~/.config/atuin/` |
 | `shell/television/` | `~/.config/television/` |
 | `tmux/` | `~/.config/tmux/` |
+| `tmux/workmux/` | `~/.config/workmux/` |
+| `terminal/ghostty/` | `~/.config/ghostty/` |
 | `nvim/` | `~/.config/nvim/` |
 | `git/gitconfig` | `~/.gitconfig` |
 | `git/ignore`, `git/allowed_signers` | `~/.config/git/` |
@@ -43,7 +48,9 @@ ln -sf "$PWD/shell/bash/bashrc" ~/.bashrc
 ln -sf "$PWD/shell/bash/bash_profile" ~/.bash_profile
 
 ln -sfn "$PWD/tmux" ~/.config/tmux
+ln -sfn "$PWD/tmux/workmux" ~/.config/workmux
 ln -sfn "$PWD/nvim" ~/.config/nvim
+ln -sfn "$PWD/terminal/ghostty" ~/.config/ghostty
 
 ln -sfn "$PWD/git/gh-dash" ~/.config/gh-dash
 ln -sf "$PWD/git/gh/config.yml" ~/.config/gh/config.yml
@@ -56,6 +63,7 @@ Then:
 - Set `user.email`, `signing.opAccount` and `user.signingkey` in `~/.gitconfig`, and put your signing public key in `~/.config/git/allowed_signers`.
 - Install tmux plugins: `git clone https://github.com/tmux-plugins/tpm ~/.config/tmux/plugins/tpm`, then `prefix + I` in tmux.
 - Generate the zoxide init for Nushell: `zoxide init nushell | save -f ~/.zoxide.nu`.
+- Install workmux's Claude Code status hooks and skills: `workmux setup`.
 - Log in to GitHub: `gh auth login` (the token lives in `~/.config/gh/hosts.yml`, which is not tracked).
 
 ## Tools
@@ -63,5 +71,5 @@ Then:
 Most CLI tools are installed with Homebrew:
 
 ```bash
-brew install nushell starship atuin zoxide carapace television tmux neovim gh gh-dash lazygit git-delta fzf ripgrep fd eza
+brew install nushell starship atuin zoxide carapace television tmux neovim gh gh-dash lazygit git-delta fzf ripgrep fd eza workmux mise direnv glow kubectx
 ```

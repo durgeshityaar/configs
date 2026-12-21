@@ -906,7 +906,8 @@ alias lt = eza --tree --level=2 --long --icons --git
 alias v = nvim
 alias as = aerospace
 alias asr = atuin scripts run
-alias oc = opencode 
+alias oc = opencode
+alias wm = workmux
 
 def ff [] {
     aerospace list-windows --all | fzf --bind 'enter:execute(bash -c "aerospace focus --window-id {1}")+abort'
@@ -948,6 +949,7 @@ source ~/.cache/carapace/init.nu
 source ~/.local/share/atuin/init.nu
 source ~/.config/nushell/tv-init.nu
 use ~/.cache/starship/init.nu
+use ~/.cache/mise/init.nu
 
 
 $env.DIRENV_LOG_FORMAT = ""

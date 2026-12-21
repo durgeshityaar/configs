@@ -1,0 +1,14 @@
+font-family = JetBrainsMono Nerd Font Mono
+font-size = 16.5
+background-blur-radius = 20
+mouse-hide-while-typing = true
+window-decoration = false
+macos-option-as-alt = true
+theme = github-dark
+# custom-shader = shaders/space.glsl  # disabled: causes continuous ~30% GPU usage / battery drain
+
+# Split navigation (Ctrl+Alt+arrows are taken by GNOME workspace switching)
+keybind = ctrl+shift+h=goto_split:left
+keybind = ctrl+shift+l=goto_split:right
+keybind = ctrl+shift+k=goto_split:up
+keybind = ctrl+shift+j=goto_split:down
