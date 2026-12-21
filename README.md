@@ -1,33 +1,52 @@
 # configs
 
-Configs for my Fedora Linux setup: shell, prompt, terminal multiplexer, editor, Git and GitHub.
+Configs for my Fedora Linux setup, grouped by what they do.
 
-| Folder | Tool | Goes to |
-| --- | --- | --- |
-| `nushell/` | Nushell (login shell) | `~/.config/nushell/` |
-| `bash/` | bash | `~/.bashrc`, `~/.bash_profile` |
-| `starship.toml` | Starship prompt | `~/.config/starship.toml` |
-| `atuin/` | Atuin shell history | `~/.config/atuin/` |
-| `television/` | television fuzzy finder + channels | `~/.config/television/` |
-| `tmux/` | tmux (prefix `C-a`, TPM plugins) | `~/.config/tmux/` |
-| `nvim/` | Neovim (NvChad + lazy.nvim) | `~/.config/nvim/` |
-| `git/` | Git, SSH commit signing via 1Password | `~/.gitconfig`, `~/.config/git/` |
-| `gh/` | GitHub CLI | `~/.config/gh/config.yml` |
-| `gh-dash/` | gh-dash | `~/.config/gh-dash/` |
+```
+shell/          shell, prompt and shell helpers
+  nushell/        Nushell (login shell)
+  bash/           bash
+  starship/       Starship prompt
+  atuin/          Atuin shell history
+  television/     television fuzzy finder + channels
+tmux/           terminal multiplexer (prefix C-a, TPM plugins)
+nvim/           Neovim (NvChad + lazy.nvim)
+git/            Git, SSH commit signing via 1Password
+  gh/             GitHub CLI
+  gh-dash/        gh-dash
+```
+
+| Path in repo | Goes to |
+| --- | --- |
+| `shell/nushell/` | `~/.config/nushell/` |
+| `shell/bash/bashrc`, `bash_profile` | `~/.bashrc`, `~/.bash_profile` |
+| `shell/starship/starship.toml` | `~/.config/starship.toml` |
+| `shell/atuin/` | `~/.config/atuin/` |
+| `shell/television/` | `~/.config/television/` |
+| `tmux/` | `~/.config/tmux/` |
+| `nvim/` | `~/.config/nvim/` |
+| `git/gitconfig` | `~/.gitconfig` |
+| `git/ignore`, `git/allowed_signers` | `~/.config/git/` |
+| `git/gh/config.yml` | `~/.config/gh/config.yml` |
+| `git/gh-dash/` | `~/.config/gh-dash/` |
 
 ## Setup
 
 ```bash
 git clone https://github.com/durgeshityaar/configs ~/configs
 cd ~/configs
-
-mkdir -p ~/.config
-for d in nushell atuin television tmux nvim gh-dash; do ln -sfn "$PWD/$d" ~/.config/$d; done
 mkdir -p ~/.config/gh ~/.config/git
-ln -sf "$PWD/gh/config.yml" ~/.config/gh/config.yml
-ln -sf "$PWD/starship.toml" ~/.config/starship.toml
-ln -sf "$PWD/bash/bashrc" ~/.bashrc
-ln -sf "$PWD/bash/bash_profile" ~/.bash_profile
+
+for d in nushell atuin television; do ln -sfn "$PWD/shell/$d" ~/.config/$d; done
+ln -sf "$PWD/shell/starship/starship.toml" ~/.config/starship.toml
+ln -sf "$PWD/shell/bash/bashrc" ~/.bashrc
+ln -sf "$PWD/shell/bash/bash_profile" ~/.bash_profile
+
+ln -sfn "$PWD/tmux" ~/.config/tmux
+ln -sfn "$PWD/nvim" ~/.config/nvim
+
+ln -sfn "$PWD/git/gh-dash" ~/.config/gh-dash
+ln -sf "$PWD/git/gh/config.yml" ~/.config/gh/config.yml
 cp git/gitconfig ~/.gitconfig
 cp git/ignore git/allowed_signers ~/.config/git/
 ```
