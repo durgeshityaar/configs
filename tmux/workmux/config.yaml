@@ -1,6 +1,19 @@
 agent: claude
+nerdfont: true
+mode: session
+window_prefix: "{project}-"
 
-panes:
-  - command: <agent>
-    focus: true
-  - split: horizontal
+windows:
+  - name: edit
+    panes:
+      - command: nvim .
+  - name: agent
+    panes:
+      - command: <agent>
+        focus: true
+  - name: git
+    panes:
+      - command: gitui
+  - name: shell
+    panes:
+      - focus: false

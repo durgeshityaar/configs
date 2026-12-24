@@ -17,6 +17,7 @@ nvim/           Neovim (NvChad + lazy.nvim)
 git/            Git, SSH commit signing via 1Password
   gh/             GitHub CLI
   gh-dash/        gh-dash
+bin/            my own scripts (tickets picker, git signing unlock)
 ```
 
 | Path in repo | Goes to |
@@ -34,13 +35,14 @@ git/            Git, SSH commit signing via 1Password
 | `git/ignore`, `git/allowed_signers` | `~/.config/git/` |
 | `git/gh/config.yml` | `~/.config/gh/config.yml` |
 | `git/gh-dash/` | `~/.config/gh-dash/` |
+| `bin/` scripts | `~/.local/bin/` |
 
 ## Setup
 
 ```bash
 git clone https://github.com/durgeshityaar/configs ~/configs
 cd ~/configs
-mkdir -p ~/.config/gh ~/.config/git
+mkdir -p ~/.config/gh ~/.config/git ~/.local/bin
 
 for d in nushell atuin television; do ln -sfn "$PWD/shell/$d" ~/.config/$d; done
 ln -sf "$PWD/shell/starship/starship.toml" ~/.config/starship.toml
@@ -54,6 +56,7 @@ ln -sfn "$PWD/terminal/ghostty" ~/.config/ghostty
 
 ln -sfn "$PWD/git/gh-dash" ~/.config/gh-dash
 ln -sf "$PWD/git/gh/config.yml" ~/.config/gh/config.yml
+for s in tickets git-signing-unlock; do ln -sf "$PWD/bin/$s" ~/.local/bin/$s; done
 cp git/gitconfig ~/.gitconfig
 cp git/ignore git/allowed_signers ~/.config/git/
 ```

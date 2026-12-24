@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Loads the git signing key into ssh-agent. The key's passphrase is read from
+# 1Password by `op` (Touch ID / app unlock); it is never typed or written to disk.
+#
+#   git-signing-unlock          load the key now (no-op if already loaded)
+#   gpg.ssh.program=<this>      git calls it with `-Y ...`; it loads the key on
+#                               first sign, then runs ssh-keygen
+set -euo pipefail
+
+KEY="${GIT_SIGNING_KEY:-$HOME/.ssh/id_ed25519_signing}"
+ITEM="${GIT_SIGNING_OP_ITEM:-Git signing key}"
+# Which 1Password account holds the item, when `op` is signed in to more than one.
+ACCOUNT="${GIT_SIGNING_OP_ACCOUNT:-$(git config --get signing.opAccount || true)}"
+
+# GNOME's gcr-ssh-agent hangs on passphrase-protected keys; talk to the ssh-agent behind it.
+# After a restart that ssh-agent is not running yet; listing keys starts it.
+ssh-add -l >/dev/null 2>&1 || true
+if [ "${SSH_AUTH_SOCK:-}" = "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gcr/ssh" ] && [ -S "${SSH_AUTH_SOCK%/ssh}/.ssh" ]; then
+  export SSH_AUTH_SOCK="${SSH_AUTH_SOCK%/ssh}/.ssh"
+fi
+
+# ssh-add calls this same script as its askpass helper.
+if [ -n "${GIT_SIGNING_ASKPASS:-}" ]; then
+  exec op item get "$ITEM" ${ACCOUNT:+--account "$ACCOUNT"} --fields label=password --reveal
+fi
+
+unlock() {
+  ssh-add -T "$KEY.pub" >/dev/null 2>&1 && return 0
+  GIT_SIGNING_ASKPASS=1 SSH_ASKPASS="$0" SSH_ASKPASS_REQUIRE=force \
+    ssh-add -t "${GIT_SIGNING_TTL:-12h}" "$KEY" </dev/null >&2
+}
+
+if [ "${1:-}" = "-Y" ]; then
+  [ "${2:-}" = "sign" ] && unlock
+  exec ssh-keygen "$@"
+fi
+
+unlock && echo "Signing key loaded." >&2

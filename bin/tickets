@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Pick any ticket worktree, open or closed, from any repo.
+# tab: select several   ctrl-g: move to a group
+# ctrl-p: review a pull request
+# enter: open   ctrl-n: new   ctrl-x: close (keeps the work)   ctrl-r: remove worktree and local branch
+set -euo pipefail
+root="${TICKETS_ROOT:-$HOME/code/work/BeCause}"
+repos="because-backend because-frontend because-iac"
+groups="${TICKETS_GROUPS:-$HOME/.config/tickets/groups}" # one "repo/handle group" per line
+mkdir -p "$(dirname "$groups")"; touch "$groups"
+list() {
+  for repo in $repos; do
+    [ -d "$root/$repo" ] || continue
+    (cd "$root/$repo" && workmux list --json) |
+      jq -r --arg r "$repo" '.[] | select(.path | contains("__worktrees")) | [$r, .handle, (if .is_open then "open" else "closed" end), .branch] | @tsv' || true
+  done | awk -F'\t' -v OFS='\t' -v file="$groups" '
+    BEGIN { while ((getline line < file) > 0) { split(line, f, " "); group[f[1]] = f[2] } }
+    { g = group[$1 "/" $2]; print (g == "" ? "~" : g), (g == "" ? "-" : g), $0 }' |
+    LC_ALL=C sort -t $'\t' -k1,1 -k3,3 -k4,4 | cut -f2- | column -t -s $'\t'
+}
+set_group() { # repo/handle, group (empty: none)
+  local rest; rest=$(awk -v k="$1" '$1 != k' "$groups")
+  { [ -z "$rest" ] || echo "$rest"; [ -z "$2" ] || echo "$1 $2"; } > "$groups"
+}
+ask_group() {
+  local known; known=$(awk '{print $2}' "$groups" | sort -u | paste -sd ' ')
+  [ -z "$known" ] || echo "Groups: $known" >&2
+  read -rp "Group (empty for none): " REPLY
+  REPLY=$(tr -s '[:space:]' '-' <<<"$REPLY" | sed 's/^-*//; s/-*$//')
+}
+remove() {
+  local dir="${root}/${repo}__worktrees/$handle" changes unpushed answer
+  changes=$(git -C "$dir" status --porcelain | wc -l)
+  unpushed=$(git -C "$dir" log --oneline HEAD --not --remotes | wc -l)
+  echo "Remove $handle ($branch)?"
+  echo "This deletes the worktree and the local branch. The branch on GitHub stays."
+  if [ "$changes" -gt 0 ] || [ "$unpushed" -gt 0 ]; then
+    echo; echo "Not removed: $changes uncommitted files, $unpushed commits not on GitHub."
+    read -rsn1 -p "Press any key." _; return
+  fi
+  read -rp "Type yes to remove: " answer
+  if [ "$answer" = yes ]; then (cd "$root/$repo" && workmux remove "$handle") || read -rsn1 -p "Press any key." _; fi
+  [ -d "$dir" ] || set_group "$repo/$handle" ""
+}
+pick_repo() { for r in $repos; do if [ -d "$root/$r" ]; then echo "$r"; fi; done | fzf --reverse --prompt 'repo > '; }
+review() {
+  local repo pr name about session
+  repo=$(pick_repo) || return 0
+  clear; echo "Review a pull request in $repo (leave empty to cancel)"
+  read -rp "PR number or link: " pr
+  pr=$(sed -E 's|.*/pull/([0-9]+).*|\1|; s/^#//' <<<"$pr")
+  [ -n "$pr" ] || return 0
+  cd "$root/$repo"
+  if ! [[ "$pr" =~ ^[0-9]+$ ]] || ! about=$(gh pr view "$pr" --json title,author,state --jq '"\(.title)\nby \(.author.login), \(.state | ascii_downcase)"'); then
+    read -rsn1 -p "No such pull request in $repo. Press any key." _; return
+  fi
+  echo; echo "$about"; read -rp "Enter to open it, n to cancel: " REPLY
+  [ -z "$REPLY" ] || return 0
+  name="review-$pr"
+  if ! { git fetch origin && workmux add --pr "$pr" --name "$name"; }; then read -rsn1 -p "Not created. Press any key." _; return; fi
+  set_group "$repo/$name" PR-review
+  session=$(tmux list-panes -a -F '#{session_name} #{pane_current_path}' | awk -v d="$root/${repo}__worktrees/$name" '$2 == d {print $1; exit}')
+  [ -z "$session" ] || tmux new-window -t "=$session:" -n review -c "$root/${repo}__worktrees/$name" tuicr pr "$pr"
+  exit 0
+}
+create() {
+  local repo base branch name answer
+  repo=$(pick_repo) || return 0
+  base=origin/develop; [ "$repo" = because-iac ] && base=origin/main
+  clear; echo "New worktree in $repo (leave the branch empty to cancel)"
+  read -rp "Branch, e.g. feat/2087-settings-api: " branch
+  [ -n "$branch" ] || return 0
+  if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+    read -rsn1 -p "\"$branch\" is not a valid branch name. Press any key." _; return
+  fi
+  read -rp "Short name [${branch##*/}]: " name
+  read -rp "Start from [$base]: " answer
+  ask_group
+  name=${name:-${branch##*/}}
+  cd "$root/$repo"
+  if git fetch origin && workmux add "$branch" --name "$name" --base "${answer:-$base}"; then set_group "$repo/$name" "$REPLY"; exit 0; fi
+  read -rsn1 -p "Not created. Press any key." _
+}
+while true; do
+  out=$(list | fzf --exact --prompt 'ticket > ' --reverse --multi --expect ctrl-n,ctrl-p,ctrl-x,ctrl-r,ctrl-g \
+    --header 'enter open | ctrl-n new | ctrl-p review PR | ctrl-g group | ctrl-x close | ctrl-r remove | tab select | esc cancel') || [ -n "$out" ] || exit 0
+  key=$(sed -n 1p <<<"$out")
+  if [ "$key" = ctrl-n ]; then create; continue; fi
+  if [ "$key" = ctrl-p ]; then review; continue; fi
+  rows=$(sed 1d <<<"$out")
+  [ -n "$rows" ] || exit 0
+  clear
+  case "$key" in
+    ctrl-g)
+      echo "Move to a group:"; awk '{print "  " $3}' <<<"$rows"; ask_group
+      while read -r _ repo handle _; do set_group "$repo/$handle" "$REPLY"; done <<<"$rows"; continue ;;
+    ctrl-x)
+      while read -r _ repo handle state _; do
+        if [ "$state" = open ]; then (cd "$root/$repo" && workmux close "$handle" </dev/null) || sleep 2; fi
+      done <<<"$rows"; continue ;;
+  esac
+  if [ "$(wc -l <<<"$rows")" -gt 1 ]; then read -rsn1 -p "Select only one ticket for this. Press any key." _; continue; fi
+  read -r _ repo handle state branch <<<"$rows"
+  if [ "$key" = ctrl-r ]; then remove; continue; fi
+  cd "$root/$repo"
+  if [ "$state" = open ]; then exec workmux open "$handle"; fi
+  exec workmux open "$handle" --continue
+done
