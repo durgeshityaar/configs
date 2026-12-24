@@ -72,6 +72,12 @@ Status is one of: `not started`, `planning`, `plan ready`, `building <slice>`, `
 - Frontend may start on mock data once the API contract is agreed.
 - Reuse an existing worktree and agent for a ticket. Never make a second one.
 
+### Unclear tickets
+
+If a ticket does not say clearly what to build, or leaves edge cases open, run the `requirements-clarifier` subagent before starting its agent. Skip it for clear tickets. It cannot read GitHub, so give it the full text of the ticket, its comments and the epic, plus the repo path.
+
+Check its answer, look up anything the code can answer, and show the user only the questions that are left. Save the answers under Decisions. Never add its suggestions to the scope without the user's yes.
+
 ## 3. Start an agent
 
 Run from inside the ticket's repo, not the parent `BeCause` folder:
@@ -115,7 +121,9 @@ The agent cannot see this chat, so the prompt must contain:
 
 Compare it with the ticket and the actual code. Look for: wrong assumptions, missed ticket items, extra scope, permissions, tenant isolation, two jobs running at once, retries, large tables, personal data left behind, migrations, rollback, and tests that would really fail without the change.
 
-Send problems back until none are left. Then show the user a short version: what it does, the slices, the risks, your recommendation. **Stop for approval.**
+For a big or risky plan (migration, deleting or anonymizing data, permissions, payments, a new job, or several repos), also run the `architect-designer` subagent. Give it the ticket text, the decisions and the repo path. Ask for its own design **before** showing it the plan, then compare the two. Check every difference against the code. Skip it for small plans.
+
+Send problems back until none are left. Then show the user a short version: what it does, the slices, the risks, where the second opinion disagreed, your recommendation. **Stop for approval.**
 
 ## 6. Build and review, one slice at a time
 
