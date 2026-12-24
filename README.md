@@ -17,6 +17,9 @@ nvim/           Neovim (NvChad + lazy.nvim)
 git/            Git, SSH commit signing via 1Password
   gh/             GitHub CLI
   gh-dash/        gh-dash
+claude/         Claude Code
+  skills/         tech-lead (mine) and skills from mattpocock/skills (MIT)
+  agents/         subagents, roles inspired by omerxx/dotfiles
 bin/            my own scripts (tickets picker, git signing unlock)
 ```
 
@@ -35,6 +38,8 @@ bin/            my own scripts (tickets picker, git signing unlock)
 | `git/ignore`, `git/allowed_signers` | `~/.config/git/` |
 | `git/gh/config.yml` | `~/.config/gh/config.yml` |
 | `git/gh-dash/` | `~/.config/gh-dash/` |
+| `claude/skills/*` | `~/.claude/skills/` |
+| `claude/agents/` | `~/.claude/agents/` |
 | `bin/` scripts | `~/.local/bin/` |
 
 ## Setup
@@ -42,7 +47,7 @@ bin/            my own scripts (tickets picker, git signing unlock)
 ```bash
 git clone https://github.com/durgeshityaar/configs ~/configs
 cd ~/configs
-mkdir -p ~/.config/gh ~/.config/git ~/.local/bin
+mkdir -p ~/.config/gh ~/.config/git ~/.local/bin ~/.claude/skills
 
 for d in nushell atuin television; do ln -sfn "$PWD/shell/$d" ~/.config/$d; done
 ln -sf "$PWD/shell/starship/starship.toml" ~/.config/starship.toml
@@ -56,6 +61,8 @@ ln -sfn "$PWD/terminal/ghostty" ~/.config/ghostty
 
 ln -sfn "$PWD/git/gh-dash" ~/.config/gh-dash
 ln -sf "$PWD/git/gh/config.yml" ~/.config/gh/config.yml
+for s in claude/skills/*; do ln -sfn "$PWD/$s" ~/.claude/skills/$(basename "$s"); done
+ln -sfn "$PWD/claude/agents" ~/.claude/agents
 for s in tickets git-signing-unlock; do ln -sf "$PWD/bin/$s" ~/.local/bin/$s; done
 cp git/gitconfig ~/.gitconfig
 cp git/ignore git/allowed_signers ~/.config/git/
