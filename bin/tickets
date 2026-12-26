@@ -1,32 +1,277 @@
 #!/usr/bin/env bash
-# Pick any ticket worktree, open or closed, from any repo.
-# tab: select several   ctrl-g: move to a group
-# ctrl-p: review a pull request
-# enter: open   ctrl-n: new   ctrl-x: close (keeps the work)   ctrl-r: remove worktree and local branch
+# Tree of all ticket worktrees, open or closed, from any repo, under their group.
+# An epic is a group with a main agent: a Claude that runs /tech-lead in its own tmux session.
+# Press ? in the picker for all keys.
 set -euo pipefail
 root="${TICKETS_ROOT:-$HOME/code/work/BeCause}"
-repos="because-backend because-frontend because-iac"
-groups="${TICKETS_GROUPS:-$HOME/.config/tickets/groups}" # one "repo/handle group" per line
-mkdir -p "$(dirname "$groups")"; touch "$groups"
-list() {
-  for repo in $repos; do
-    [ -d "$root/$repo" ] || continue
-    (cd "$root/$repo" && workmux list --json) |
-      jq -r --arg r "$repo" '.[] | select(.path | contains("__worktrees")) | [$r, .handle, (if .is_open then "open" else "closed" end), .branch] | @tsv' || true
+with_tickets="" without_tickets="" # every git repo in the folder, the ones with worktrees first
+for dir in "$root"/*/.git; do
+  [ -d "$dir" ] || continue
+  dir=${dir%/.git}
+  if [ -d "${dir}__worktrees" ]; then with_tickets+=" ${dir##*/}"; else without_tickets+=" ${dir##*/}"; fi
+done
+groups="${TICKETS_GROUPS:-$HOME/.config/tickets/groups}" # "repo/handle group" or "main/group group epic-number" per line
+folded="$(dirname "$groups")/folded" # one group per line
+prs="${XDG_CACHE_HOME:-$HOME/.cache}/tickets/prs" # repo, branch, number, state per line
+self=$(realpath "$0")
+c_off=$'\e[0m' c_key=$'\e[1;38;2;203;166;247m' c_text=$'\e[38;2;166;173;200m' c_gray=$'\e[38;2;127;132;156m' c_yellow=$'\e[38;2;249;226;175m'
+mkdir -p "$(dirname "$groups")"; touch "$groups" "$folded"
+session_of() { tr '.:' '__' <<<"epic-$1"; }
+gather() { # T group repo handle state branch agent, M group session state epic agent
+  local repo key group epic session agents dir
+  dir=$(mktemp -d)
+  workmux status --all --json >"$dir/agents" 2>/dev/null &
+  for repo in $with_tickets; do
+    (cd "$root/$repo" && workmux list --json >"$dir/$repo") &
+  done
+  wait
+  for repo in $with_tickets; do
+    [ -s "$dir/$repo" ] || continue
+    jq -r --arg r "$repo" "$worst"' .[] | select(.path | contains("__worktrees")) |
+      [$r, .handle, (if .is_open then "open" else "closed" end), .branch, (.agent_statuses | worst)] | @tsv' "$dir/$repo" || true
   done | awk -F'\t' -v OFS='\t' -v file="$groups" '
     BEGIN { while ((getline line < file) > 0) { split(line, f, " "); group[f[1]] = f[2] } }
-    { g = group[$1 "/" $2]; print (g == "" ? "~" : g), (g == "" ? "-" : g), $0 }' |
-    LC_ALL=C sort -t $'\t' -k1,1 -k3,3 -k4,4 | cut -f2- | column -t -s $'\t'
+    { g = group[$1 "/" $2]; print "T", (g == "" ? "-" : g), $0 }' | LC_ALL=C sort -t $'\t' -k3,3 -k4,4
+  while read -r key group epic; do
+    [[ "$key" == main/* ]] || continue
+    session=$(session_of "$group")
+    if tmux has-session -t "=$session" 2>/dev/null; then
+      agents=$(jq -r --arg s "$session" "$worst"' [.agents[] | select(.session == $s) | .status] | worst' "$dir/agents" 2>/dev/null) || agents=
+      printf 'M\t%s\t%s\topen\t%s\t%s\n' "$group" "$session" "${epic:--}" "${agents:--}"
+    else printf 'M\t%s\t%s\tclosed\t%s\t-\n' "$group" "$session" "${epic:--}"; fi
+  done <"$groups"
+  rm -r "$dir"
 }
+worst='def worst: . as $s | if any($s[]; . == "waiting") then "waiting" elif any($s[]; . == "working") then "working" elif any($s[]; . == "done") then "done" else "-" end;'
+fetch_prs() { # asks GitHub for the pull request of every ticket branch, then tells fzf to redraw
+  local query new names repo url # folder and GitHub names can differ: dot-github is .github
+  mkdir -p "$(dirname "$prs")"
+  new=$(awk -F'\t' '$1 == "T" {print $3 "\t" $6}' "$TICKETS_CACHE")
+  [ -n "$new" ] || return 0
+  if [ -n "$(find "$prs" -newermt '-60 seconds' 2>/dev/null)" ] && ! grep -qvFf <(cut -f1,2 "$prs") <<<"$new"; then return 0; fi
+  names=$(for repo in $with_tickets; do url=$(git -C "$root/$repo" remote get-url origin); url=${url%.git}; echo "$repo	${url##*/}"; done)
+  query=$(awk -F'\t' -v OFS='\t' 'NR == FNR { name[$1] = $2; next } { print name[$1], $2 }' <(echo "$names") <(echo "$new") | jq -Rrn '[inputs | split("\t")] | group_by(.[0]) | to_entries | map(
+      "r\(.key): repository(owner: \"demtech-ai\", name: \(.value[0][0] | tojson)) { name " + (.value | to_entries | map(
+        "b\(.key): pullRequests(headRefName: \(.value[1] | tojson), first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...pr } }") | join(" ")) + " }")
+    | "query { " + join(" ") + " } fragment pr on PullRequest { number state isDraft headRefName reviewDecision latestOpinionatedReviews(first: 20) { nodes { state author { __typename } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"')
+  new=$(timeout 15 gh api graphql -f query="$query" 2>/dev/null | jq -r '.data[] | .name as $repo | to_entries[] | select(.key != "name") | .value.nodes[]
+    | (.commits.nodes[0].commit.statusCheckRollup.state // "") as $ci
+    | [$repo, .headRefName, .number,
+        (if .state == "MERGED" then "merged" elif .state == "CLOSED" then "closed"
+         elif $ci == "FAILURE" or $ci == "ERROR" then "CI failed"
+         elif .reviewDecision == "CHANGES_REQUESTED" then "changes asked"
+         elif .isDraft then "draft"
+         elif $ci == "PENDING" or $ci == "EXPECTED" then "CI running"
+         elif .reviewDecision == "APPROVED" then
+           (if any(.latestOpinionatedReviews.nodes[]; .state == "APPROVED" and .author.__typename != "Bot") then "approved" else "bot approved" end)
+         else "in review" end)] | @tsv') || return 0
+  # Branches without a pull request are kept too, so they are not asked for again right away.
+  awk -F'\t' -v OFS='\t' 'NR == FNR { if ($0 != "") { print; has[$1 FS $2] = 1 }; next } !(($1 FS $2) in has) { print $1, $2, "", "" }' \
+    <(awk -F'\t' -v OFS='\t' 'NR == FNR { folder[$2] = $1; next } $1 in folder { $1 = folder[$1]; print }' <(echo "$names") <(echo "$new")) <(awk -F'\t' '$1 == "T" {print $3 "\t" $6}' "$TICKETS_CACHE") >"$prs.new"
+  mv "$prs.new" "$prs"
+  echo "reload-sync:\"$self\" --render"
+}
+# Prints: kind group repo handle state branch text. While searching, folds are ignored.
+render() {
+  Q="${FZF_QUERY:-}" LC_ALL=C.UTF-8 awk -F'\t' -v OFS='\t' -v folds="$folded" -v prs="$prs" -v cols="${FZF_COLUMNS:-$(tput cols 2>/dev/null || echo 100)}" '
+    function hit(text,  i) { for (i = 1; i <= words; i++) if (!index(tolower(text), word[i])) return 0; return 1 }
+    function rgb(v) { return "\033[38;2;" v "m" }
+    function short(repo) { sub(/^because-/, "", repo); sub(/-google-cloud$/, "", repo); return repo }
+    function fit(text, w) { return length(text) > w ? substr(text, 1, w - 1) "…" : sprintf("%-" w "s", text) }
+    function min(a, b) { return a < b ? a : b }
+    function max(a, b) { return a > b ? a : b }
+    function agent(a) { return a in says ? says[a] : "" }
+    function tint(a) { return a == "waiting" ? yellow : a == "working" ? blue : a == "done" ? green : fg }
+    function pr_tint(s) { return s == "CI failed" ? red : s == "changes asked" ? yellow : s == "CI running" ? blue : s == "approved" ? green : gray }
+    BEGIN {
+      words = split(tolower(ENVIRON["Q"]), word, " ")
+      while ((getline line < folds) > 0) fold[line] = 1
+      while ((getline line < prs) > 0) { split(line, f, "\t"); if (f[3] != "") { pr[f[1], f[2]] = "#" f[3] " " f[4]; pr_state[f[1], f[2]] = f[4] } }
+      off = "\033[0m"; bold = "\033[1m"
+      fg = rgb("205;214;244"); gray = rgb("127;132;156"); mauve = rgb("203;166;247")
+      yellow = rgb("249;226;175"); blue = rgb("137;180;250"); green = rgb("166;227;161"); red = rgb("243;139;168")
+      says["waiting"] = "needs you"; says["working"] = "working"; says["done"] = "done"
+    }
+    { if (!($2 in seen)) { seen[$2] = 1; names[++n] = $2 } }
+    $1 == "M" { main[$2] = $4; epic[$2] = $5; busy[$2] = $6; next }
+    {
+      total[$2]++; p = pr[$3, $6]
+      wr = max(wr, min(16, length(short($3)))); wh = max(wh, length($4)); wa = max(wa, length(agent($7))); wp = max(wp, length(p))
+      if (hit($2 " " $3 " " $4 " " $5 " " $6 " " agent($7) " " p)) { shown[$2]++; row[$2, shown[$2]] = $0 }
+    }
+    END {
+      room = cols - 5
+      used = 7 + wr + 2 + (wa ? wa + 2 : 0) + (wp ? wp + 2 : 0)
+      wh = max(10, wh < room - used ? wh : room - used)
+      wb = room - used - wh - 2
+      for (i = 1; i <= n; i++) rank[i] = (names[i] == "-" ? 3 : (names[i] in main) ? 1 : 2) " " names[i]
+      n = asort(rank)
+      for (i = 1; i <= n; i++) {
+        g = substr(rank[i], 3); is_epic = g in main
+        if (!shown[g] && !hit(g (is_epic ? " main agent " agent(busy[g]) : ""))) continue
+        any = 1; closed = !words && (g in fold)
+        name = g == "-" ? "No group" : g
+        info = is_epic ? (main[g] == "open" ? "◆" : "◇") " main agent" (main[g] == "open" ? "" : " closed") : ""
+        status = is_epic ? agent(busy[g]) : ""
+        count = total[g] + 0 (total[g] == 1 ? " ticket" : " tickets")
+        pad = room - 2 - length(name) - (info ? 2 + length(info) : 0) - (status ? 2 + length(status) : 0) - length(count)
+        text = gray (closed ? "▶ " : "▼ ") off bold (is_epic ? mauve : fg) name off
+        if (info) text = text "  " (main[g] == "open" ? tint(busy[g]) : gray) info off
+        if (status) text = text "  " tint(busy[g]) status off
+        text = text sprintf("%" max(2, pad) "s", "") gray count off
+        print "G", g, "-", "-", (is_epic ? main[g] : "none"), (is_epic ? epic[g] : "-"), text
+        if (closed) continue
+        for (j = 1; j <= shown[g]; j++) {
+          split(row[g, j], f, "\t"); live = f[5] == "open"; p = pr[f[3], f[6]]
+          text = gray "  " (j == shown[g] ? "└─ " : "├─ ") (live ? tint(f[7]) "●" : "○") " " gray fit(short(f[3]), wr) "  " (live ? fg : gray) fit(f[4], wh)
+          if (wa) text = text "  " tint(f[7]) fit(agent(f[7]), wa)
+          if (wp) text = text "  " pr_tint(pr_state[f[3], f[6]]) fit(p, wp)
+          if (wb >= 8) text = text "  " gray fit(f[6], wb)
+          print f[1], g, f[3], f[4], f[5], f[6], text off
+        }
+      }
+      if (!any) print "E", "-", "-", "-", "-", "-", gray (words ? "Nothing found." : "No tickets yet. Press e for an epic or n for a ticket.") off
+    }' "$TICKETS_CACHE"
+}
+hints() { # key label ...: one line, as many as fit
+  local line="" width=1 most="${FZF_COLUMNS:-100}"
+  while [ $# -gt 1 ]; do
+    width=$((width + ${#1} + ${#2} + 4)); [ "$width" -lt "$most" ] || break
+    line+=" $c_key$1$c_off $c_text$2$c_off  "; shift 2
+  done
+  echo "$line"
+}
+keys() { # normal|search, kind, group, state, branch: the bar at the bottom
+  local mode="$1" kind="${2:-}" group="${3:-}" state="${4:-}" branch="${5:-}" about="" fold=(h fold)
+  if grep -qxF -- "$group" "$folded"; then fold=(l unfold); fi
+  [ "$kind" != T ] || about="$branch"
+  if [ "$kind" = G ] && [ "$state" != none ]; then about="epic #$branch"; fi
+  echo " $c_gray$about$c_off"
+  if [ "$mode" = search ]; then hints type "to search" enter open esc back; return; fi
+  if [ "${FZF_SELECT_COUNT:-0}" -gt 0 ]; then hints "$FZF_SELECT_COUNT" selected g group x close space unselect "?" help; return; fi
+  case "$kind/$state" in
+    T/open) hints enter open x close d remove g group space select / search "?" help ;;
+    T/*) hints enter open d remove g group space select / search "?" help ;;
+    G/none) if [ "$group" = - ]; then hints "${fold[@]}" n "new ticket" e "new epic" / search "?" help
+      else hints enter "start main agent" "${fold[@]}" n "new ticket" / search "?" help; fi ;;
+    G/open) hints enter "main agent" "${fold[@]}" x close d remove n "new ticket" / search "?" help ;;
+    G/*) hints enter "main agent" "${fold[@]}" d remove n "new ticket" / search "?" help ;;
+    *) hints e "new epic" n "new ticket" p "review PR" "?" help q quit ;;
+  esac
+}
+help() {
+  clear
+  line() { printf '  %s%-10s%s %s\n' "$c_key" "$1" "$c_off" "$2"; }
+  echo; echo "  Move"
+  line "j k" "down, up (arrows work too)"; line "h l" "fold, unfold a group"; line "/" "search, esc to leave"; line "space" "select several"
+  echo; echo "  Open"
+  line "enter" "open the ticket, or the main agent of a group"; line "e" "new epic with a main agent"; line "n" "new ticket"; line "p" "review a pull request"
+  echo; echo "  Change"
+  line "g" "move to a group"; line "x" "close the session, the work stays"; line "d" "remove the worktree and local branch, asks first"
+  echo; echo "  ${c_gray}● open   ○ closed   ◆ main agent   yellow: needs you$c_off"
+  echo "  ${c_gray}During search, use ctrl: ctrl-e n p g x, and ctrl-r to remove.$c_off"
+  echo; read -rsn1 -p "  Press any key to go back." _
+}
+position() { # row: its line in the list, or the line of its group
+  awk -F'\t' -v last="$1" '
+    BEGIN { split(last, l, "\t") }
+    $1 == "T" && l[1] == "T" && $3 == l[3] && $4 == l[4] { found = NR; exit }
+    $1 == "G" && $2 == l[2] { home = NR }
+    END { print found ? found : home ? home : 1 }'
+}
+leave_search() { # letters, kind group repo handle: prints what fzf should do
+  export FZF_QUERY=''
+  render | position "$2	$3	$4	$5" >"$TICKETS_CACHE.at"
+  echo "hide-input+rebind($1)+reload-sync:FZF_QUERY= \"$self\" --render"
+}
+loaded() { # after a redraw: during a search, go to the first ticket found
+  if [ -e "$TICKETS_CACHE.at" ]; then echo "pos($(cat "$TICKETS_CACHE.at"))"; rm "$TICKETS_CACHE.at"; return; fi
+  [ -z "${FZF_QUERY:-}" ] || render | awk -F'\t' '$1 == "T" { print "pos(" NR ")"; exit }'
+}
+fold() { # left|right, kind, group: prints what fzf should do
+  local pos
+  [ -z "${FZF_QUERY:-}" ] || return 0
+  pos=$(render | awk -F'\t' -v g="$3" '$1 == "G" && $2 == g { print NR; exit }')
+  grep -vxF -- "$3" "$folded" >"$folded.new" || true
+  [ "$1" = right ] || echo "$3" >>"$folded.new"
+  mv "$folded.new" "$folded"
+  if [ "$1" = left ] && [ "$2" = T ]; then printf 'pos(%s)+' "$pos"; fi
+  echo "reload-sync:\"$self\" --render"
+}
+case "${1:-}" in
+  --render) render; exit ;;
+  --leave) shift; leave_search "$@"; exit ;;
+  --loaded) loaded; exit ;;
+  --keys) shift; keys "$@"; exit ;;
+  --prs) fetch_prs; exit ;;
+  --help) help; exit ;;
+  --fold) shift; fold "$@"; exit ;;
+esac
 set_group() { # repo/handle, group (empty: none)
   local rest; rest=$(awk -v k="$1" '$1 != k' "$groups")
   { [ -z "$rest" ] || echo "$rest"; [ -z "$2" ] || echo "$1 $2"; } > "$groups"
 }
-ask_group() {
-  local known; known=$(awk '{print $2}' "$groups" | sort -u | paste -sd ' ')
-  [ -z "$known" ] || echo "Groups: $known" >&2
-  read -rp "Group (empty for none): " REPLY
-  REPLY=$(tr -s '[:space:]' '-' <<<"$REPLY" | sed 's/^-*//; s/-*$//')
+ask_group() { # title, group to leave out, group to put first: fails when cancelled
+  local pick others
+  others=$(awk '{print $2}' "$groups" | sort -u | grep -vxF -e "${2:-}" -e "${3:-}" || true)
+  pick=$({
+    [ -z "${3:-}" ] || printf '%s\t%s\n' "$3" "$3"
+    [ -z "$others" ] || awk -v OFS='\t' '{print $1, $1}' <<<"$others"
+    [ "${2:-}" = - ] || printf -- '-\t%sNo group%s\n' "$c_gray" "$c_off"
+    printf '+\t%s+ New group%s\n' "$c_key" "$c_off"
+  } | fzf --ansi --reverse --exact --cycle --delimiter '\t' --with-nth 2 --info hidden --no-separator --highlight-line \
+    --prompt ' / ' --header "$1" --footer " ${c_key}enter$c_off ${c_text}choose$c_off   ${c_key}esc$c_off ${c_text}cancel$c_off" --footer-border line \
+    --pointer '▌' --gutter ' ' --color 'bg:-1,bg+:#313244,fg+:-1,gutter:-1,pointer:#cba6f7,prompt:#cba6f7,footer-border:#45475a') || return 1
+  pick=${pick%%$'\t'*}
+  case "$pick" in
+    -) REPLY="" ;;
+    +) clear; read -rp "Name of the new group (empty to cancel): " REPLY
+      REPLY=$(tr -d '[:cntrl:]' <<<"$REPLY" | tr -s '[:space:]' '-' | sed 's/^-*//; s/-*$//')
+      [ -n "$REPLY" ] || return 1 ;;
+    *) REPLY="$pick" ;;
+  esac
+}
+open_main() { # group, epic number
+  local group="$1" epic="$2" session id start
+  session=$(session_of "$group")
+  if ! tmux has-session -t "=$session" 2>/dev/null; then
+    # Same group, same conversation, also after a restart.
+    id=$(uuidgen --sha1 --namespace @url --name "tickets/$root/$group")
+    start=(claude --session-id "$id" --name "$session" "/tech-lead $epic")
+    if compgen -G "$HOME/.claude/projects/*/$id.jsonl" >/dev/null; then start=(claude --resume "$id"); fi
+    tmux new-session -d -s "$session" -n agent -c "$root" bash -c '"$@"; exec "${SHELL:-bash}"' main "${start[@]}"
+  fi
+  if [ -n "${TMUX:-}" ]; then exec tmux switch-client -t "=$session"; fi
+  exec tmux attach-session -t "=$session"
+}
+new_epic() { # group (empty: ask for one)
+  local group="$1" epic title name
+  clear; echo "Start a main agent for ${group:-a new epic} (leave empty to cancel)"
+  read -rp "Epic number in BeCause: " epic
+  epic=$(sed -E 's|.*/issues/([0-9]+).*|\1|; s/^#//' <<<"$epic")
+  [ -n "$epic" ] || return 0
+  if ! [[ "$epic" =~ ^[0-9]+$ ]] || ! title=$(gh issue view "$epic" -R demtech-ai/BeCause --json title --jq .title); then
+    read -rsn1 -p "No such issue in BeCause. Press any key." _; return
+  fi
+  echo; echo "$title"; echo
+  if [ -z "$group" ]; then
+    read -rp "Short name, e.g. csv-export: " name
+    name=$(tr -s '[:space:]/' '-' <<<"$name" | sed 's/^-*//; s/-*$//')
+    group="$epic${name:+-$name}"
+  fi
+  read -rp "Enter to start /tech-lead $epic in $group, n to cancel: " REPLY
+  [ -z "$REPLY" ] || return 0
+  set_group "main/$group" "$group $epic"
+  open_main "$group" "$epic"
+}
+remove_main() { # group
+  local answer session; session=$(session_of "$1")
+  echo "Remove the main agent from $1?"
+  echo "This closes its session. The tickets, their agents and the conversation stay."
+  read -rp "Type yes to remove: " answer
+  [ "$answer" = yes ] || return 0
+  set_group "main/$1" ""
+  tmux kill-session -t "=$session" 2>/dev/null || true
 }
 remove() {
   local dir="${root}/${repo}__worktrees/$handle" changes unpushed answer
@@ -42,7 +287,7 @@ remove() {
   if [ "$answer" = yes ]; then (cd "$root/$repo" && workmux remove "$handle") || read -rsn1 -p "Press any key." _; fi
   [ -d "$dir" ] || set_group "$repo/$handle" ""
 }
-pick_repo() { for r in $repos; do if [ -d "$root/$r" ]; then echo "$r"; fi; done | fzf --reverse --prompt 'repo > '; }
+pick_repo() { printf '%s\n' $with_tickets $without_tickets | fzf --exact --cycle --reverse --prompt 'repo > '; }
 review() {
   local repo pr name about session
   repo=$(pick_repo) || return 0
@@ -63,46 +308,94 @@ review() {
   [ -z "$session" ] || tmux new-window -t "=$session:" -n review -c "$root/${repo}__worktrees/$name" tuicr pr "$pr"
   exit 0
 }
-create() {
+slug() { sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g' <<<"${1,,}"; } # same as workmux
+create() { # group to suggest
   local repo base branch name answer
   repo=$(pick_repo) || return 0
-  base=origin/develop; [ "$repo" = because-iac ] && base=origin/main
+  base=$(git -C "$root/$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || base=origin/main
   clear; echo "New worktree in $repo (leave the branch empty to cancel)"
   read -rp "Branch, e.g. feat/2087-settings-api: " branch
   [ -n "$branch" ] || return 0
   if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
     read -rsn1 -p "\"$branch\" is not a valid branch name. Press any key." _; return
   fi
-  read -rp "Short name [${branch##*/}]: " name
+  read -rp "Short name [$(slug "${branch##*/}")]: " name
   read -rp "Start from [$base]: " answer
-  ask_group
-  name=${name:-${branch##*/}}
+  ask_group " New ticket $(slug "${name:-${branch##*/}}"): which group?" "" "${1:-}" || return 0
+  name=$(slug "${name:-${branch##*/}}")
   cd "$root/$repo"
   if git fetch origin && workmux add "$branch" --name "$name" --base "${answer:-$base}"; then set_group "$repo/$name" "$REPLY"; exit 0; fi
   read -rsn1 -p "Not created. Press any key." _
 }
-while true; do
-  out=$(list | fzf --exact --prompt 'ticket > ' --reverse --multi --expect ctrl-n,ctrl-p,ctrl-x,ctrl-r,ctrl-g \
-    --header 'enter open | ctrl-n new | ctrl-p review PR | ctrl-g group | ctrl-x close | ctrl-r remove | tab select | esc cancel') || [ -n "$out" ] || exit 0
-  key=$(sed -n 1p <<<"$out")
-  if [ "$key" = ctrl-n ]; then create; continue; fi
-  if [ "$key" = ctrl-p ]; then review; continue; fi
-  rows=$(sed 1d <<<"$out")
-  [ -n "$rows" ] || exit 0
-  clear
-  case "$key" in
-    ctrl-g)
-      echo "Move to a group:"; awk '{print "  " $3}' <<<"$rows"; ask_group
-      while read -r _ repo handle _; do set_group "$repo/$handle" "$REPLY"; done <<<"$rows"; continue ;;
-    ctrl-x)
-      while read -r _ repo handle state _; do
-        if [ "$state" = open ]; then (cd "$root/$repo" && workmux close "$handle" </dev/null) || sleep 2; fi
-      done <<<"$rows"; continue ;;
-  esac
-  if [ "$(wc -l <<<"$rows")" -gt 1 ]; then read -rsn1 -p "Select only one ticket for this. Press any key." _; continue; fi
-  read -r _ repo handle state branch <<<"$rows"
-  if [ "$key" = ctrl-r ]; then remove; continue; fi
-  cd "$root/$repo"
+TICKETS_CACHE=$(mktemp); export TICKETS_CACHE; trap 'rm -f "$TICKETS_CACHE" "$TICKETS_CACHE.at"' EXIT
+open_row() { # opens one ticket and leaves
+  cd "$root/$repo"; rm -f "$TICKETS_CACHE"
   if [ "$state" = open ]; then exec workmux open "$handle"; fi
   exec workmux open "$handle" --continue
+}
+letters=j,k,h,l,e,n,p,g,x,d,q,/,?,space
+last=""
+while true; do
+  gather >"$TICKETS_CACHE"
+  summary=$(awk -F'\t' '($1 == "T" ? $5 : $4) == "open" { open++ } ($1 == "T" ? $7 : $6) == "waiting" { wait++ } END { print open + 0, wait + 0 }' "$TICKETS_CACHE")
+  waiting=${summary#* }; summary=" $c_gray${summary% *} open$c_off"
+  [ "$waiting" = 0 ] || summary+="$c_gray · $c_yellow$waiting need$([ "$waiting" -gt 1 ] || echo s) you$c_off"
+  rows=$(FZF_QUERY='' render)
+  at=$(position "$last" <<<"$rows")
+  bar="{1} {2} {5} {6}"
+  out=$(ESCDELAY=25 fzf <<<"$rows" --with-shell 'bash -c' --sync --ansi --disabled --reverse --multi --no-sort --cycle \
+    --delimiter '\t' --with-nth 7 --id-nth 1..4 --info hidden --no-separator --no-scrollbar \
+    --prompt ' / ' --ghost 'name, branch, #PR or "needs you"' --header "$summary" --footer ' ' --footer-border line \
+    --highlight-line --pointer '▌' --marker '✓' --gutter ' ' \
+    --color 'bg:-1,bg+:#313244,fg+:-1,gutter:-1,pointer:#cba6f7,marker:#a6e3a1,prompt:#cba6f7,footer-border:#45475a,ghost:#6c7086' \
+    --bind "start:hide-input+pos($at)+bg-transform:\"$self\" --prs" \
+    --bind "focus,multi,load:transform-footer:\"$self\" --keys \$([ \"\$FZF_INPUT_STATE\" = hidden ] && echo normal || echo search) $bar" \
+    --bind "change:reload-sync:\"$self\" --render" \
+    --bind "load:+transform:\"$self\" --loaded" \
+    --bind "resize:reload-sync:\"$self\" --render" \
+    --bind "j:down,k:up,space:toggle+down,q:abort" \
+    --bind "h,left:transform:\"$self\" --fold left {1} {2}" \
+    --bind "l,right:transform:\"$self\" --fold right {1} {2}" \
+    --bind "/:unbind($letters)+show-input+transform-footer:\"$self\" --keys search $bar" \
+    --bind "esc:clear-query+transform:[ \"\$FZF_INPUT_STATE\" = hidden ] && echo abort || \"$self\" --leave '$letters' {1} {2} {3} {4}" \
+    --bind "?:execute:\"$self\" --help" \
+    --bind 'enter:print(open)+accept' --bind 'e,ctrl-e:print(epic)+accept' --bind 'n,ctrl-n:print(new)+accept' --bind 'p,ctrl-p:print(review)+accept' \
+    --bind 'g,ctrl-g:print(group)+accept' --bind 'x,ctrl-x:print(close)+accept' --bind 'd,ctrl-r:print(remove)+accept') || exit 0
+  key=$(sed -n 1p <<<"$out")
+  rows=$(sed 1d <<<"$out")
+  last=$(head -1 <<<"$rows")
+  IFS=$'\t' read -r kind group repo handle state branch _ <<<"$rows"
+  clear
+  case "$key" in
+    new) if [ "$group" = - ]; then create; else create "$group"; fi; continue ;;
+    epic) new_epic ""; continue ;;
+    review) review; continue ;;
+  esac
+  [ "$kind" != E ] || continue
+  case "$key" in
+    group)
+      rows=$(grep '^T' <<<"$rows") || { read -rsn1 -p "Select tickets for this, not a group. Press any key." _; continue; }
+      from=$(cut -f2 <<<"$rows" | sort -u); [ "$(wc -l <<<"$from")" = 1 ] || from=""
+      title=$(awk -F'\t' '{ print " " $4 "   now in: " ($2 == "-" ? "no group" : $2) }' <<<"$rows")
+      ask_group "$title"$'\n\n Move to:' "$from" || continue
+      while IFS=$'\t' read -r _ _ repo handle _; do set_group "$repo/$handle" "$REPLY"; done <<<"$rows"; continue ;;
+    close)
+      while IFS=$'\t' read -r kind group repo handle state _; do
+        [ "$state" = open ] || continue
+        if [ "$kind" = G ]; then tmux kill-session -t "=$(session_of "$group")" || sleep 2
+        else (cd "$root/$repo" && workmux close "$handle" </dev/null) || sleep 2; fi
+      done <<<"$rows"; continue ;;
+  esac
+  if [ "$(wc -l <<<"$rows")" -gt 1 ]; then read -rsn1 -p "Select only one for this. Press any key." _; continue; fi
+  if [ "$kind" = G ]; then
+    if [ "$group" = - ]; then continue; fi
+    if [ "$key" = remove ]; then
+      if [ "$state" = none ]; then read -rsn1 -p "$group has no main agent to remove. Press any key." _; else remove_main "$group"; fi
+      continue
+    fi
+    if [ "$state" = none ]; then new_epic "$group"; else open_main "$group" "$branch"; fi
+    continue
+  fi
+  if [ "$key" = remove ]; then remove; continue; fi
+  open_row
 done

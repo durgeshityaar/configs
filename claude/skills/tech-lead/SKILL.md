@@ -89,14 +89,14 @@ workmux add feat/<ticket>-<short-name> --name <ticket>-<short-name> --base <base
 workmux wait <repo>:<handle> --status working --timeout 120
 ```
 
-Then put the ticket in the epic's group, so the tickets picker (`Ctrl-a T`) shows the whole epic together. Use one group for the epic, one word without spaces, like `3000-csv-export`, and note it in the state file. A ticket the user already grouped keeps its group:
+Then put the ticket in the epic's group, so the tickets picker (`Ctrl-a T`) shows the whole epic together. The picker shows you as the main agent above them. Your tmux session is named `epic-<group>` (`tmux display-message -p '#S'`), so use that group. If the session has another name, use one word without spaces, like `3000-csv-export`. Note the group in the state file. A ticket the user already grouped keeps its group:
 
 ```bash
 key=<repo>/<handle>; file=~/.config/tickets/groups
 grep -q "^$key " "$file" 2>/dev/null || echo "$key <group>" >> "$file"
 ```
 
-Base: `origin/develop` for backend and frontend, `origin/main` for because-iac, or the blocker's branch when stacked.
+Base: the repo's default branch (`git symbolic-ref --short refs/remotes/origin/HEAD`), or the blocker's branch when stacked.
 
 The agent cannot see this chat, so the prompt must contain:
 
