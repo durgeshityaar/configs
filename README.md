@@ -20,7 +20,7 @@ git/            Git, SSH commit signing via 1Password
 claude/         Claude Code
   skills/         tech-lead (mine) and skills from mattpocock/skills (MIT)
   agents/         subagents, roles inspired by omerxx/dotfiles
-bin/            my own scripts (tickets picker, git signing unlock)
+bin/            my own scripts (tickets picker, epic overview, git signing unlock)
 ```
 
 | Path in repo | Goes to |
@@ -63,7 +63,7 @@ ln -sfn "$PWD/git/gh-dash" ~/.config/gh-dash
 ln -sf "$PWD/git/gh/config.yml" ~/.config/gh/config.yml
 for s in claude/skills/*; do ln -sfn "$PWD/$s" ~/.claude/skills/$(basename "$s"); done
 ln -sfn "$PWD/claude/agents" ~/.claude/agents
-for s in tickets git-signing-unlock; do ln -sf "$PWD/bin/$s" ~/.local/bin/$s; done
+for s in tickets epic-strip git-signing-unlock; do ln -sf "$PWD/bin/$s" ~/.local/bin/$s; done
 cp git/gitconfig ~/.gitconfig
 cp git/ignore git/allowed_signers ~/.config/git/
 ```

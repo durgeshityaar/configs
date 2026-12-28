@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# Live overview of one epic, in a small pane above the main agent's chat: every ticket of the
+# parts being worked on, its steps, and what it waits for. It only reads.
+#   epic-strip                       open it in this session, or close it (Ctrl-a O)
+#                                    scroll: mouse wheel, arrows, j k, PgUp PgDn, g G
+#   epic-strip --open SESSION EPIC   used by the tickets picker
+#   epic-strip --show EPIC           what runs inside the pane
+set -uo pipefail
+self=$(realpath "$0")
+groups="${TICKETS_GROUPS:-$HOME/.config/tickets/groups}"
+
+open_strip() { # target pane or window, epic
+  local pane
+  pane=$(tmux split-window -d -v -b -l 3 -t "$1" -P -F '#{pane_id}' "$self" --show "$2") || return 1
+  tmux set-option -p -t "$pane" @epic_strip 1
+}
+case "${1:-}" in
+  --open) open_strip "=$2:" "$3"; exit ;;
+  --show) epic=$2 ;;
+  *)
+    [ -n "${TMUX_PANE:-}" ] || { echo "Run this inside the main agent's tmux session."; exit 1; }
+    pane=$(tmux list-panes -t "$TMUX_PANE" -F '#{@epic_strip} #{pane_id}' | awk '$1 == 1 {print $2}')
+    if [ -n "$pane" ]; then exec tmux kill-pane -t "$pane"; fi
+    session=$(tmux display-message -p -t "$TMUX_PANE" '#S')
+    epic=$(awk -v s="$session" '$1 ~ /^main\// { n = "epic-" $2; gsub(/[.:]/, "_", n); if (n == s) print $3 }' "$groups")
+    [ -n "$epic" ] || { tmux display-message "No epic here. Open a main agent first (Ctrl-a T)."; exit 0; }
+    open_strip "$TMUX_PANE" "$epic"; exit ;;
+esac
+
+notes="$HOME/.claude/epics/$epic.md"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/epic-strip/$epic"
+mkdir -p "$cache"
+parts="${XDG_CACHE_HOME:-$HOME/.cache}/tickets/parts/$epic" # written by tickets --parts
+tickets="$cache/list" agents="$cache/agents" height=0 window=0 manual=0 top=0 page=0 last=0 rows=() asked=0 busy=$SECONDS
+main=$([ -z "${TMUX_PANE:-}" ] || tmux display-message -p -t "$TMUX_PANE" '#S')
+: >"$agents"
+stty -echo 2>/dev/null
+printf '\e[?25l\e[?1000h\e[?1006h' # no cursor, mouse wheel
+trap 'printf "\e[?1000l\e[?1006l\e[?25h"' EXIT
+
+read_notes() { # number, repo, handle, branch, status, waiting for, PR
+  awk -F'|' -v OFS='\t' '
+    function trim(s) { gsub(/^[ \t`]+|[ \t`]+$/, "", s); return s }
+    !/^\|/ { header = 0; next }
+    !header { if (!/Ticket/ || !/Status/) next; delete col; for (i = 2; i < NF; i++) col[trim($i)] = i; header = 1; next }
+    /^\|[ :|-]+\|?$/ { next }
+    { n = trim($col["Ticket"]); if (match(n, /[0-9]+/)) n = substr(n, RSTART, RLENGTH)
+      print n, trim($col["Repo"]), trim($col["Handle"]), trim($col["Branch"]), trim($col["Status"]), trim($col["Waiting for"]), "PR" in col ? trim($col["PR"]) : "" }' "$notes" 2>/dev/null
+}
+ask_github() { # own cache, so the picker keeps its list
+  [ $((SECONDS - asked)) -ge 60 ] || [ "$asked" = 0 ] || return 0
+  asked=$((SECONDS + 1))
+  awk -F'\t' -v OFS='\t' '$4 != "" && $4 != "-" { print "T", "-", $2, $3, "open", $4 }' "$tickets" >"$cache/rows"
+  "$(dirname "$self")/tickets" --parts "$epic" >/dev/null 2>&1 </dev/null &
+  TICKETS_CACHE="$cache/rows" XDG_CACHE_HOME="$cache" timeout 40 "$(dirname "$self")/tickets" --prs >/dev/null 2>&1 </dev/null &
+}
+render() { # columns, lines that fit; prints every line with a mark: = fixed, y needs you, w in work, - other
+  local age title finished idle=0
+  age=$((($(date +%s) - $(stat -c %Y "$notes")) / 60))
+  title=$(cat "$parts.title" 2>/dev/null) || title=$(sed -n '1s/^# *Epic *[0-9]*: *//p' "$notes")
+  finished=$(awk '/^## / { on = /^## Finished tickets/ } on && /^[|-]/ && match($0, /[0-9][0-9][0-9]+/) { printf "%s ", substr($0, RSTART, RLENGTH) }' "$notes")
+  if grep -q 'working$' "$agents"; then busy=$SECONDS; elif [ $((SECONDS - busy)) -ge 60 ]; then idle=1; fi
+  awk -F'\t' -v cols="$1" -v max="$2" -v epic="$epic" -v title="$title" -v age="$age" -v finished="$finished" -v idle="$idle" \
+    -v parts="$parts" -v agents="$agents" -v prs="$cache/tickets/prs" '
+    function cut(s, n) { return length(s) <= n ? s : (n < 2 ? "" : substr(s, 1, n - 1) "…") }
+    function words(s, n) { if (length(s) <= n) return s; s = substr(s, 1, n); if (!sub(/ [^ ]*$/, "", s)) s = substr(s, 1, n - 1); return s "…" }
+    function rgb(c, s) { return "\033[38;2;" c "m" s "\033[39m" }
+    function cell(c, s, w) { s = cut(s, w - 1); return rgb(c, s) sprintf("%*s", w - length(s), "") }
+    function step(s, w) { return cell(s == "✓" && !faded ? green : s == "✓" ? gray : blue, s, w) }
+    function head() { return cell(gray, "plan", wp) cell(gray, "build", wb) cell(gray, "review", wr) rgb(gray, "PR") }
+    function out(mark, s) { print mark s "\033[K" }
+    function mark(i) { return color[i] != gray ? "y" : pr_no[i] == "" && plan[i] != "" ? "w" : "-" }
+    function part_line(p, names,  progress) {
+      progress = size[p] ? done_in[p] + 0 " of " size[p] : ""
+      s = cut(name_of[p], (names ? left : cols - 1) - 3 - length(progress))
+      return " " (size[p] && done_in[p] == size[p] ? rgb(gray, s) : rgb(text, s)) "  " rgb(gray, progress) (names ? sprintf("%*s", left - 3 - length(s) - length(progress), "") head() : "")
+    }
+    function ticket_line(i,  s, dot) {
+      faded = merged[i]
+      dot = faded ? rgb(gray, "●") : live[key[i]] == "waiting" ? rgb(yellow, "●") : live[key[i]] == "working" ? rgb(blue, "●") : rgb(gray, handle[i] == "" ? "○" : "●")
+      s = " " dot " " cell(faded || handle[i] == "" ? gray : text, number[i] " " handle[i], wn)
+      if (wo) s = s cell(gray, repo[i], wo)
+      s = s step(plan[i], wp) step(build[i], wb) step(review[i], wr)
+      if (pr_no[i] == "") s = s cell(gray, "", wq)
+      else if (faded) s = s cell(gray, "#" pr_no[i] " ✓", wq)
+      else s = s cell(color[i] == red ? red : text, "#" pr_no[i], wq)
+      return s rgb(color[i], words(note[i], cols - left - wp - wb - wr - wq - 1))
+    }
+    BEGIN {
+      yellow = "249;226;175"; blue = "137;180;250"; green = "166;227;161"; red = "243;139;168"; gray = "127;132;156"; text = "205;214;244"; purple = "203;166;247"
+      wp = 6; wb = 7; wr = 8; wq = 9; wo = cols >= 90 ? 16 : 0
+      if (cols < 70) { wp = 5; wb = 6; wr = 7; wq = 8 }
+      wn = cols - 3 - wo - wp - wb - wr - wq - 13; if (wn > 26) wn = 26; if (wn < 6) wn = 6
+      left = 3 + wn + wo
+      while ((getline line < agents) > 0) { split(line, f, "\t"); if (live[f[1]] != "waiting" && (live[f[1]] != "working" || f[2] == "waiting")) live[f[1]] = f[2] }
+      while ((getline line < prs) > 0) { split(line, f, "\t"); if (f[3] != "") { found[f[1], f[2]] = f[3]; state[f[1], f[2]] = f[4] } }
+      k = split(finished, f, " "); for (i = 1; i <= k; i++) closed[f[i]] = 1
+      while ((getline line < parts) > 0) {
+        split(line, f, "\t"); order[++np] = f[1]; name_of[f[1]] = f[3]; k = split(f[4], g, ",")
+        for (i = 1; i <= k; i++) if (g[i] != "") { if (!(g[i] in part_of)) total++; part_of[g[i]] = f[1]; size[f[1]]++ }
+      }
+      grouped = np
+    }
+    {
+      i = ++n; number[i] = $1; s = tolower($5); wait = $6; ps = state[$2, $4]; p = found[$2, $4]
+      if (p == "" && match($7, /[0-9]+/)) p = substr($7, RSTART, RLENGTH)
+      if (!grouped && !($1 in part_of)) { part_of[$1] = 0; total++ }
+      if (!($1 in part_of)) { part_of[$1] = "other"; name_of["other"] = "Other tickets"; order[np + 1] = "other"; extra = 1 }
+      place[i] = part_of[$1]; rows[place[i]]++
+      key[i] = $2 "/" $3; repo[i] = $2; sub(/^because-/, "", repo[i]); handle[i] = $3; sub(/^[0-9]+-/, "", handle[i]); pr_no[i] = p; color[i] = gray
+      mine = wait ~ /^(the )?user/; sub(/^(the )?user *[:,]? */, "", wait)
+      merged[i] = s ~ /merged/ || ps == "merged"
+      if (merged[i] || p != "" || s ~ /pr open|ready to push/) plan[i] = build[i] = review[i] = "✓"
+      else if (s ~ /review/) { plan[i] = build[i] = "✓"; review[i] = "now" }
+      else if (s ~ /build/) {
+        plan[i] = "✓"; build[i] = "now"
+        if (match(s, /[0-9]+ *(of|\/) *[0-9]+/)) { build[i] = substr(s, RSTART, RLENGTH); gsub(/ *of */, "/", build[i]); gsub(/ /, "", build[i]) }
+      }
+      else if (s ~ /plan ready/) plan[i] = "✓"
+      else if (s ~ /planning/) plan[i] = "now"
+      seen[$1] = 1
+      if (merged[i]) next
+      open[$1] = 1
+      if (live[key[i]] == "waiting") { note[i] = "answer it"; color[i] = yellow }
+      else if (ps == "CI failed" || ps == "changes asked") { note[i] = ps; color[i] = red }
+      else if (ps == "approved") { note[i] = "merge it"; color[i] = yellow }
+      else if (ps == "CI running") note[i] = ps
+      else if (p != "" || s ~ /pr open/) {
+        if (mine) { note[i] = ps == "" || ps == "draft" ? "review it" : "get a review"; color[i] = yellow }
+        else note[i] = match(wait, /#[0-9]+/) ? "after " substr(wait, RSTART, RLENGTH) : "in review"
+      }
+      else if (s ~ /ready to push/) {
+        if (match(wait, /#[0-9]+/)) note[i] = "push after " substr(wait, RSTART, RLENGTH)
+        else { note[i] = "approve the push"; color[i] = yellow }
+      }
+      else if (s ~ /plan ready/ && mine) { note[i] = "approve the plan"; color[i] = yellow }
+      else if (mine) { note[i] = wait == "" ? "needs you" : wait; color[i] = yellow }
+      else if (match(wait, /[0-9][0-9][0-9]+/)) note[i] = "after " substr(wait, RSTART, RLENGTH)
+      else if (s ~ /blocked/) note[i] = wait == "" ? "blocked" : wait
+    }
+    END {
+      for (t in seen) if (!(t in open)) closed[t] = 1
+      for (t in closed) if (t in part_of) { done_in[part_of[t]]++; if (part_of[t] != "other") done++ }
+      if (extra) np++
+      for (i = 1; i <= n; i++) if (color[i] != gray) need++
+      for (j = 1; j <= np; j++) {
+        p = order[j]; full = size[p] && done_in[p] == size[p]
+        if (!rows[p] && !done_in[p]) { later[++nl] = p " " name_of[p]; continue }
+        shown_parts++; finished_part[p] = full
+        if (full) for (i = 1; i <= n; i++) if (place[i] == p) skip[i] = 1
+      }
+      for (i = 1; i <= n; i++) if (!skip[i]) { count++; if (merged[i]) old++ }
+      show_later = nl > 0
+      fixed = !grouped || 1 + shown_parts + count + show_later > max
+
+      finish = total && done == total
+      side = finish ? "all " total " merged" : done + 0 " of " total + 0 " merged"; plain = side; side = rgb(gray, side)
+      if (age >= 30 && !finish) { s = "notes " (age < 60 ? age " min" : int(age / 60) " h") " old · "; plain = s plain; side = rgb(gray, s) side }
+      if (need) { s = need (need == 1 ? " needs" : " need") " you"; plain = s " · " plain; side = rgb(yellow, s) rgb(gray, " · ") side }
+      if (idle && !finish) { s = "nobody is working"; plain = s " · " plain; side = rgb(yellow, s) rgb(gray, " · ") side }
+      s = cut("#" epic " " title, cols - length(plain) - 4)
+      out("=", " \033[1m" rgb(purple, s) "\033[22m" sprintf("%*s", cols - length(s) - length(plain) - 2, "") side)
+      if (fixed) out("=", sprintf("%*s", left, "") head())
+      if (!grouped) { for (i = 1; i <= n; i++) out(mark(i), ticket_line(i)) }
+      else for (j = 1; j <= np; j++) {
+        p = order[j]; if (!(p in finished_part)) continue
+        out("-", part_line(p, !fixed && !named && !finished_part[p])); if (!finished_part[p]) named = 1
+        for (i = 1; i <= n; i++) if (place[i] == p && !skip[i]) out(mark(i), ticket_line(i))
+      }
+      if (show_later) {
+        s = ""; for (j = 1; j <= nl; j++) {
+          if (length(s) + length(later[j]) + 3 + (j < nl ? 10 : 0) > cols - 9) { s = s (s == "" ? "" : " · ") "+" nl - j + 1 (s == "" ? " parts" : " more"); break }
+          s = s (s == "" ? "" : " · ") later[j]
+        }
+        out("-", " " rgb(gray, "Later  " s))
+      }
+    }' "$tickets"
+}
+draw() { # as many lines as needed, up to half of the window; a height set by hand stays
+  local cols now have want
+  if [ -n "${TMUX_PANE:-}" ]; then
+    read -r cols now have < <(tmux display-message -p -t "$TMUX_PANE" '#{pane_width} #{window_height} #{pane_height}') || return 0
+  else read -r have cols < <(stty size 2>/dev/null) || return 0; now=$((have * 2)); fi
+  if [ ! -s "$notes" ]; then
+    rows=(); printf '\e[H #%s  The main agent has not written its notes yet.\e[K\e[J' "$epic"; return
+  fi
+  if [ "$now" != "$window" ]; then manual=0; elif [ "$have" != "$height" ]; then manual=$have; fi
+  mapfile -t rows < <(render "$cols" $((manual ? manual : now / 2)))
+  want=${#rows[@]}; [ "$want" -le $((now / 2)) ] || want=$((now / 2))
+  if [ "$manual" = 0 ] && [ -n "${TMUX_PANE:-}" ] && [ "$want" != "$have" ]; then
+    tmux resize-pane -t "$TMUX_PANE" -y "$want"
+    have=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_height}')
+  fi
+  height=$have window=$now
+  paint
+}
+paint() { # the fixed lines, then the part of the list that fits
+  local fixed=0 total=${#rows[@]} i you=0 work=0 above below note="" screen=""
+  [ "$total" -gt 0 ] || return 0
+  while [ "$fixed" -lt "$total" ] && [ "${rows[fixed]:0:1}" = "=" ]; do fixed=$((fixed + 1)); done
+  if [ "$total" -le "$height" ]; then page=0 last=0 top=0
+  else
+    [ "$height" -ge $((fixed + 2)) ] || fixed=1
+    page=$((height - fixed - 1)); [ "$page" -ge 1 ] || page=1
+    last=$((total - fixed - page))
+    [ "$top" -le "$last" ] || top=$last
+    [ "$top" -ge 0 ] || top=0
+  fi
+  for ((i = 0; i < fixed; i++)); do screen+=${rows[i]:1}$'\r\n'; done
+  if [ "$page" = 0 ]; then
+    for ((i = fixed; i < total; i++)); do screen+=${rows[i]:1}$'\r\n'; done
+  else
+    for ((i = fixed + top; i < fixed + top + page; i++)); do screen+=${rows[i]:1}$'\r\n'; done
+    for ((; i < total; i++)); do case "${rows[i]:0:1}" in y) you=$((you + 1)) ;; w) work=$((work + 1)) ;; esac; done
+    above=$top below=$((last - top))
+    [ "$above" = 0 ] || note="↑ $above"
+    [ "$below" = 0 ] || note+="${note:+  }↓ $below more"
+    [ "$you" = 0 ] || note+=" · $you for you"
+    [ "$work" = 0 ] || note+=" · $work in work"
+    screen+=$'   \e[38;2;249;226;175m'"$note"$'\e[38;2;127;132;156m   scroll: wheel or j k\e[39m\e[K\r\n'
+  fi
+  printf '\e[H%s\e[J' "${screen%$'\r\n'}"
+}
+press() { # one key or mouse event; everything that does not scroll goes to the chat
+  local key="$1" c=""
+  if [ "$key" = $'\e' ]; then
+    while IFS= read -rsn1 -t 0.02 c; do
+      key+=$c
+      case "$key" in $'\e[' | $'\eO') ;; $'\e['*[A-Za-z~] | $'\eO'?) break ;; esac
+    done
+  fi
+  case "$key" in
+    $'\e[<64;'* | $'\e[<65;'*) c=3; [ "${key:4:1}" = 5 ] || c=-3; top=$((top + c)) ;;
+    $'\e[<'*) return ;;
+    k | $'\e[A' | $'\eOA') top=$((top - 1)) ;;
+    j | $'\e[B' | $'\eOB') top=$((top + 1)) ;;
+    $'\e[5~') top=$((top - page)) ;;
+    $'\e[6~' | " ") top=$((top + page)) ;;
+    g | $'\e[H' | $'\e[1~') top=0 ;;
+    G | $'\e[F' | $'\e[4~') top=$last ;;
+    *) while IFS= read -rsn1 -t 0.01 _; do :; done
+      tmux select-pane -t "$TMUX_PANE" -D 2>/dev/null; return ;;
+  esac
+  [ "$top" -le "$last" ] || top=$last
+  [ "$top" -ge 0 ] || top=0
+  paint
+}
+
+while :; do
+  if [ -n "${TMUX_PANE:-}" ]; then
+    read -r panes attached < <(tmux display-message -p -t "$TMUX_PANE" '#{window_panes} #{session_attached}') || exit 0
+    [ "${panes:-1}" -gt 1 ] || exit 0
+  fi
+  if [ "${attached:-1}" != 0 ]; then
+    read_notes >"$tickets"
+    workmux status --all --json 2>/dev/null | jq -r --arg main "$main" '.agents[]? | if .session == $main then "main" else
+      ((.workdir // "") | select(contains("__worktrees/")) | split("/") | (map(contains("__worktrees")) | index(true)) as $i | (.[$i] | sub("__worktrees$"; "")) + "/" + .[$i + 1]) end + "\t" + .status' >"$agents.new" 2>/dev/null &&
+      mv "$agents.new" "$agents"
+    ask_github
+    draw
+  fi
+  size=$(stty size 2>/dev/null)
+  until=$((SECONDS + 5))
+  while [ "$SECONDS" -lt "$until" ]; do
+    IFS= read -rsn1 -t 1 key; code=$?
+    if [ "$code" = 0 ]; then press "$key"; elif [ "$code" = 1 ]; then sleep 1; fi
+    now=$(stty size 2>/dev/null)
+    if [ "$now" != "$size" ]; then draw; size=$(stty size 2>/dev/null); fi
+  done
+done

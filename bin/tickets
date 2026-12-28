@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Tree of all ticket worktrees, open or closed, from any repo, under their group.
+# Tickets of an epic made of parts are nested under their part.
 # An epic is a group with a main agent: a Claude that runs /tech-lead in its own tmux session.
 # Press ? in the picker for all keys.
 set -euo pipefail
@@ -11,8 +12,9 @@ for dir in "$root"/*/.git; do
   if [ -d "${dir}__worktrees" ]; then with_tickets+=" ${dir##*/}"; else without_tickets+=" ${dir##*/}"; fi
 done
 groups="${TICKETS_GROUPS:-$HOME/.config/tickets/groups}" # "repo/handle group" or "main/group group epic-number" per line
-folded="$(dirname "$groups")/folded" # one group per line
+folded="$(dirname "$groups")/folded" # one group, or group#part, per line
 prs="${XDG_CACHE_HOME:-$HOME/.cache}/tickets/prs" # repo, branch, number, state per line
+parts="${XDG_CACHE_HOME:-$HOME/.cache}/tickets/parts" # a file per epic: position, issue, title, ",tickets,", number of parts; and <epic>.title
 self=$(realpath "$0")
 c_off=$'\e[0m' c_key=$'\e[1;38;2;203;166;247m' c_text=$'\e[38;2;166;173;200m' c_gray=$'\e[38;2;127;132;156m' c_yellow=$'\e[38;2;249;226;175m'
 mkdir -p "$(dirname "$groups")"; touch "$groups" "$folded"
@@ -43,18 +45,40 @@ gather() { # T group repo handle state branch agent, M group session state epic 
   rm -r "$dir"
 }
 worst='def worst: . as $s | if any($s[]; . == "waiting") then "waiting" elif any($s[]; . == "working") then "working" elif any($s[]; . == "done") then "done" else "-" end;'
+fetch_parts() { # epic: saves its parts, fails when nothing is new
+  local file="$parts/$1" new raw
+  local clean='def clean: sub("^(\\[[^]]*\\] *)+"; "") | sub(": .*"; "") | sub(" *\\([^)]*\\)$"; ""); '
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  [ -z "$(find "$file" -newermt '-600 seconds' 2>/dev/null)" ] || return 1
+  mkdir -p "$parts"
+  raw=$(timeout 15 gh api graphql -F n="$1" -f query='query($n: Int!) { repository(owner: "demtech-ai", name: "BeCause") { issue(number: $n) { title subIssues(first: 50) { nodes { number title subIssues(first: 50) { nodes { number } } } } } } }' 2>/dev/null) || return 1
+  new=$(jq -r "$clean"'.data.repository.issue.subIssues.nodes | length as $total | to_entries[] | select(.value.subIssues.nodes | length > 0)
+    | [.key + 1, .value.number, (.value.title | clean), "," + ([.value.subIssues.nodes[].number | tostring] | join(",")) + ",", $total] | @tsv' <<<"$raw") || return 1
+  jq -r "$clean"'.data.repository.issue.title | clean' <<<"$raw" >"$file.title"
+  if [ -e "$file" ] && [ "$new" = "$(cat "$file")" ]; then touch "$file"; return 1; fi
+  printf '%s' "${new:+$new$'\n'}" >"$file.new"; mv "$file.new" "$file"
+}
+refresh() { # what the picker asks GitHub for after it is shown
+  local epic redraw="" out
+  while read -r epic; do if fetch_parts "$epic"; then redraw="reload-sync:\"$self\" --render"; fi; done < <(awk -F'\t' '$1 == "M" && $5 != "-" {print $5}' "$TICKETS_CACHE")
+  out=$(fetch_prs)
+  echo "${out:-$redraw}"
+}
 fetch_prs() { # asks GitHub for the pull request of every ticket branch, then tells fzf to redraw
-  local query new names repo url # folder and GitHub names can differ: dot-github is .github
+  local query new names repo url raw # folder and GitHub names can differ: dot-github is .github
   mkdir -p "$(dirname "$prs")"
   new=$(awk -F'\t' '$1 == "T" {print $3 "\t" $6}' "$TICKETS_CACHE")
   [ -n "$new" ] || return 0
   if [ -n "$(find "$prs" -newermt '-60 seconds' 2>/dev/null)" ] && ! grep -qvFf <(cut -f1,2 "$prs") <<<"$new"; then return 0; fi
-  names=$(for repo in $with_tickets; do url=$(git -C "$root/$repo" remote get-url origin); url=${url%.git}; echo "$repo	${url##*/}"; done)
-  query=$(awk -F'\t' -v OFS='\t' 'NR == FNR { name[$1] = $2; next } { print name[$1], $2 }' <(echo "$names") <(echo "$new") | jq -Rrn '[inputs | split("\t")] | group_by(.[0]) | to_entries | map(
+  names=$(for repo in $with_tickets; do url=$(git -C "$root/$repo" remote get-url origin 2>/dev/null) || continue; url=${url%.git}; echo "$repo	${url##*/}"; done)
+  query=$(awk -F'\t' -v OFS='\t' 'NR == FNR { name[$1] = $2; next } $1 in name { print name[$1], $2 }' <(echo "$names") <(echo "$new") | jq -Rrn '[inputs | split("\t")] | group_by(.[0]) | to_entries | map(
       "r\(.key): repository(owner: \"demtech-ai\", name: \(.value[0][0] | tojson)) { name " + (.value | to_entries | map(
         "b\(.key): pullRequests(headRefName: \(.value[1] | tojson), first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...pr } }") | join(" ")) + " }")
     | "query { " + join(" ") + " } fragment pr on PullRequest { number state isDraft headRefName reviewDecision latestOpinionatedReviews(first: 20) { nodes { state author { __typename } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"')
-  new=$(timeout 15 gh api graphql -f query="$query" 2>/dev/null | jq -r '.data[] | .name as $repo | to_entries[] | select(.key != "name") | .value.nodes[]
+  raw=$(timeout 15 gh api graphql -f query="$query" 2>/dev/null) || true # one unknown repo must not hide the others
+  jq -e .data <<<"$raw" >/dev/null 2>&1 || return 0
+  new=$(jq -r 'def human: any(.latestOpinionatedReviews.nodes[]; .state == "APPROVED" and .author.__typename != "Bot");
+    .data[] | values | .name as $repo | to_entries[] | select(.key != "name") | .value.nodes[]
     | (.commits.nodes[0].commit.statusCheckRollup.state // "") as $ci
     | [$repo, .headRefName, .number,
         (if .state == "MERGED" then "merged" elif .state == "CLOSED" then "closed"
@@ -62,9 +86,9 @@ fetch_prs() { # asks GitHub for the pull request of every ticket branch, then te
          elif .reviewDecision == "CHANGES_REQUESTED" then "changes asked"
          elif .isDraft then "draft"
          elif $ci == "PENDING" or $ci == "EXPECTED" then "CI running"
-         elif .reviewDecision == "APPROVED" then
-           (if any(.latestOpinionatedReviews.nodes[]; .state == "APPROVED" and .author.__typename != "Bot") then "approved" else "bot approved" end)
-         else "in review" end)] | @tsv') || return 0
+         elif human and .reviewDecision != "REVIEW_REQUIRED" then "approved"
+         elif .reviewDecision == "APPROVED" then "bot approved"
+         else "in review" end)] | @tsv' <<<"$raw") || return 0
   # Branches without a pull request are kept too, so they are not asked for again right away.
   awk -F'\t' -v OFS='\t' 'NR == FNR { if ($0 != "") { print; has[$1 FS $2] = 1 }; next } !(($1 FS $2) in has) { print $1, $2, "", "" }' \
     <(awk -F'\t' -v OFS='\t' 'NR == FNR { folder[$2] = $1; next } $1 in folder { $1 = folder[$1]; print }' <(echo "$names") <(echo "$new")) <(awk -F'\t' '$1 == "T" {print $3 "\t" $6}' "$TICKETS_CACHE") >"$prs.new"
@@ -73,7 +97,7 @@ fetch_prs() { # asks GitHub for the pull request of every ticket branch, then te
 }
 # Prints: kind group repo handle state branch text. While searching, folds are ignored.
 render() {
-  Q="${FZF_QUERY:-}" LC_ALL=C.UTF-8 awk -F'\t' -v OFS='\t' -v folds="$folded" -v prs="$prs" -v cols="${FZF_COLUMNS:-$(tput cols 2>/dev/null || echo 100)}" '
+  Q="${FZF_QUERY:-}" LC_ALL=C.UTF-8 awk -F'\t' -v OFS='\t' -v folds="$folded" -v prs="$prs" -v parts="$parts" -v cols="${FZF_COLUMNS:-$(tput cols 2>/dev/null || echo 100)}" '
     function hit(text,  i) { for (i = 1; i <= words; i++) if (!index(tolower(text), word[i])) return 0; return 1 }
     function rgb(v) { return "\033[38;2;" v "m" }
     function short(repo) { sub(/^because-/, "", repo); sub(/-google-cloud$/, "", repo); return repo }
@@ -83,6 +107,28 @@ render() {
     function agent(a) { return a in says ? says[a] : "" }
     function tint(a) { return a == "waiting" ? yellow : a == "working" ? blue : a == "done" ? green : fg }
     function pr_tint(s) { return s == "CI failed" ? red : s == "changes asked" ? yellow : s == "CI running" ? blue : s == "approved" ? green : gray }
+    function load(g,  line, f) { # the parts of an epic
+      if (epic[g] !~ /^[0-9]+$/) return
+      while ((getline line < (parts "/" epic[g])) > 0) { split(line, f, "\t"); np[g] = f[1]; part_id[g, f[1]] = f[2]; part_name[g, f[1]] = f[3]; part_has[g, f[1]] = f[4] }
+      close(parts "/" epic[g])
+    }
+    function issue(handle, branch) { # 1577 in 1577-ticket-api or feat/1577-ticket-api
+      if (match(handle, /^[0-9]+/)) return substr(handle, 1, RLENGTH)
+      return match(branch, /[0-9][0-9][0-9]+/) ? substr(branch, RSTART, RLENGTH) : ""
+    }
+    function part_of(g, handle, branch,  i, id) {
+      id = issue(handle, branch)
+      for (i = 1; i <= np[g]; i++) if (id != "" && index(part_has[g, i], "," id ",")) return i
+      return np[g] + 1
+    }
+    function ticket(line, lead, deep,  f, live, p, text) {
+      split(line, f, "\t"); live = f[5] == "open"; p = pr[f[3], f[6]]
+      text = gray lead (live ? tint(f[7]) "●" : "○") " " gray fit(short(f[3]), wr) "  " (live ? fg : gray) fit(f[4], max(10, wh - (wb >= 8 + deep ? 0 : deep)))
+      if (wa) text = text "  " tint(f[7]) fit(agent(f[7]), wa)
+      if (wp) text = text "  " pr_tint(pr_state[f[3], f[6]]) fit(p, wp)
+      if (wb >= 8 + deep) text = text "  " gray fit(f[6], wb - deep)
+      print f[1], f[2], f[3], f[4], f[5], f[6], text off
+    }
     BEGIN {
       words = split(tolower(ENVIRON["Q"]), word, " ")
       while ((getline line < folds) > 0) fold[line] = 1
@@ -94,12 +140,14 @@ render() {
     }
     { if (!($2 in seen)) { seen[$2] = 1; names[++n] = $2 } }
     $1 == "M" { main[$2] = $4; epic[$2] = $5; busy[$2] = $6; next }
-    {
-      total[$2]++; p = pr[$3, $6]
-      wr = max(wr, min(16, length(short($3)))); wh = max(wh, length($4)); wa = max(wa, length(agent($7))); wp = max(wp, length(p))
-      if (hit($2 " " $3 " " $4 " " $5 " " $6 " " agent($7) " " p)) { shown[$2]++; row[$2, shown[$2]] = $0 }
-    }
+    { all[++rows] = $0 }
     END {
+     for (g in epic) load(g)
+     for (r = 1; r <= rows; r++) {
+      $0 = all[r]; q = part_of($2, $4, $6); size[$2, q]++; total[$2]++; p = pr[$3, $6]
+      wr = max(wr, min(16, length(short($3)))); wh = max(wh, length($4)); wa = max(wa, length(agent($7))); wp = max(wp, length(p))
+      if (hit($2 " " $3 " " $4 " " $5 " " $6 " " agent($7) " " p (np[$2] ? " " part_name[$2, q] : ""))) { shown[$2]++; k = ++in_part[$2, q]; row[$2, q, k] = $0 }
+     }
       room = cols - 5
       used = 7 + wr + 2 + (wa ? wa + 2 : 0) + (wp ? wp + 2 : 0)
       wh = max(10, wh < room - used ? wh : room - used)
@@ -121,13 +169,16 @@ render() {
         text = text sprintf("%" max(2, pad) "s", "") gray count off
         print "G", g, "-", "-", (is_epic ? main[g] : "none"), (is_epic ? epic[g] : "-"), text
         if (closed) continue
-        for (j = 1; j <= shown[g]; j++) {
-          split(row[g, j], f, "\t"); live = f[5] == "open"; p = pr[f[3], f[6]]
-          text = gray "  " (j == shown[g] ? "└─ " : "├─ ") (live ? tint(f[7]) "●" : "○") " " gray fit(short(f[3]), wr) "  " (live ? fg : gray) fit(f[4], wh)
-          if (wa) text = text "  " tint(f[7]) fit(agent(f[7]), wa)
-          if (wp) text = text "  " pr_tint(pr_state[f[3], f[6]]) fit(p, wp)
-          if (wb >= 8) text = text "  " gray fit(f[6], wb)
-          print f[1], g, f[3], f[4], f[5], f[6], text off
+        if (!np[g]) { for (j = 1; j <= shown[g]; j++) ticket(row[g, 1, j], "  " (j == shown[g] ? "└─ " : "├─ "), 0); continue }
+        last = 0; for (q = 1; q <= np[g] + 1; q++) if (in_part[g, q]) last = q
+        for (q = 1; q <= last; q++) {
+          if (!in_part[g, q]) continue
+          id = q > np[g] ? "0" : part_id[g, q]; closed = !words && ((g "#" id) in fold)
+          name = q > np[g] ? "Other tickets" : part_name[g, q]; count = size[g, q] (size[g, q] == 1 ? " ticket" : " tickets")
+          name = fit(name, min(length(name), max(10, room - 9 - length(count))))
+          print "P", g, id, "-", "-", id, gray "  " (q == last ? "└─ " : "├─ ") (closed ? "▶ " : "▼ ") off fg name off sprintf("%" max(2, room - 7 - length(name) - length(count)) "s", "") gray count off
+          if (closed) continue
+          for (j = 1; j <= in_part[g, q]; j++) ticket(row[g, q, j], "  " (q == last ? "   " : "│  ") (j == in_part[g, q] ? "└─ " : "├─ "), 3)
         }
       }
       if (!any) print "E", "-", "-", "-", "-", "-", gray (words ? "Nothing found." : "No tickets yet. Press e for an epic or n for a ticket.") off
@@ -143,7 +194,9 @@ hints() { # key label ...: one line, as many as fit
 }
 keys() { # normal|search, kind, group, state, branch: the bar at the bottom
   local mode="$1" kind="${2:-}" group="${3:-}" state="${4:-}" branch="${5:-}" about="" fold=(h fold)
-  if grep -qxF -- "$group" "$folded"; then fold=(l unfold); fi
+  local name="$group"; [ "$kind" != P ] || name="$group#$branch"
+  if grep -qxF -- "$name" "$folded"; then fold=(l unfold); fi
+  if [ "$kind" = P ] && [ "$branch" != 0 ]; then about="part #$branch"; fi
   [ "$kind" != T ] || about="$branch"
   if [ "$kind" = G ] && [ "$state" != none ]; then about="epic #$branch"; fi
   echo " $c_gray$about$c_off"
@@ -152,6 +205,7 @@ keys() { # normal|search, kind, group, state, branch: the bar at the bottom
   case "$kind/$state" in
     T/open) hints enter open x close d remove g group space select / search "?" help ;;
     T/*) hints enter open d remove g group space select / search "?" help ;;
+    P/*) hints enter "fold or unfold" "${fold[@]}" n "new ticket" / search "?" help ;;
     G/none) if [ "$group" = - ]; then hints "${fold[@]}" n "new ticket" e "new epic" / search "?" help
       else hints enter "start main agent" "${fold[@]}" n "new ticket" / search "?" help; fi ;;
     G/open) hints enter "main agent" "${fold[@]}" x close d remove n "new ticket" / search "?" help ;;
@@ -163,7 +217,7 @@ help() {
   clear
   line() { printf '  %s%-10s%s %s\n' "$c_key" "$1" "$c_off" "$2"; }
   echo; echo "  Move"
-  line "j k" "down, up (arrows work too)"; line "h l" "fold, unfold a group"; line "/" "search, esc to leave"; line "space" "select several"
+  line "j k" "down, up (arrows work too)"; line "h l" "fold, unfold a group or a part"; line "/" "search, esc to leave"; line "space" "select several"
   echo; echo "  Open"
   line "enter" "open the ticket, or the main agent of a group"; line "e" "new epic with a main agent"; line "n" "new ticket"; line "p" "review a pull request"
   echo; echo "  Change"
@@ -176,6 +230,7 @@ position() { # row: its line in the list, or the line of its group
   awk -F'\t' -v last="$1" '
     BEGIN { split(last, l, "\t") }
     $1 == "T" && l[1] == "T" && $3 == l[3] && $4 == l[4] { found = NR; exit }
+    $1 == "P" && l[1] == "P" && $2 == l[2] && $3 == l[3] { found = NR; exit }
     $1 == "G" && $2 == l[2] { home = NR }
     END { print found ? found : home ? home : 1 }'
 }
@@ -188,14 +243,22 @@ loaded() { # after a redraw: during a search, go to the first ticket found
   if [ -e "$TICKETS_CACHE.at" ]; then echo "pos($(cat "$TICKETS_CACHE.at"))"; rm "$TICKETS_CACHE.at"; return; fi
   [ -z "${FZF_QUERY:-}" ] || render | awk -F'\t' '$1 == "T" { print "pos(" NR ")"; exit }'
 }
-fold() { # left|right, kind, group: prints what fzf should do
-  local pos
+fold() { # left|right, kind, group, repo or part, handle: prints what fzf should do
+  local pos name
   [ -z "${FZF_QUERY:-}" ] || return 0
-  pos=$(render | awk -F'\t' -v g="$3" '$1 == "G" && $2 == g { print NR; exit }')
-  grep -vxF -- "$3" "$folded" >"$folded.new" || true
-  [ "$1" = right ] || echo "$3" >>"$folded.new"
+  # The line to fold: the part a ticket is in, the row itself, or for a folded part its group.
+  IFS=$'\t' read -r pos name < <(render | awk -F'\t' -v OFS='\t' -v way="$1" -v k="$2" -v g="$3" -v r="$4" -v h="$5" -v folds="$folded" '
+    BEGIN { while ((getline line < folds) > 0) fold[line] = 1 }
+    $1 == "G" { group = NR; part = 0 }
+    $1 == "P" { part = NR; name = $2 "#" $3 }
+    $1 == k && $2 == g && $3 == r && $4 == h {
+      if (k == "G" || !part || (k == "P" && way == "left" && (name in fold))) print group, g; else print part, name
+      exit }')
+  [ -n "${name:-}" ] || return 0
+  grep -vxF -- "$name" "$folded" >"$folded.new" || true
+  [ "$1" = right ] || echo "$name" >>"$folded.new"
   mv "$folded.new" "$folded"
-  if [ "$1" = left ] && [ "$2" = T ]; then printf 'pos(%s)+' "$pos"; fi
+  if [ "$1" = left ]; then printf 'pos(%s)+' "$pos"; fi
   echo "reload-sync:\"$self\" --render"
 }
 case "${1:-}" in
@@ -204,6 +267,8 @@ case "${1:-}" in
   --loaded) loaded; exit ;;
   --keys) shift; keys "$@"; exit ;;
   --prs) fetch_prs; exit ;;
+  --refresh) refresh; exit ;;
+  --parts) fetch_parts "$2" || true; exit ;;
   --help) help; exit ;;
   --fold) shift; fold "$@"; exit ;;
 esac
@@ -231,21 +296,23 @@ ask_group() { # title, group to leave out, group to put first: fails when cancel
     *) REPLY="$pick" ;;
   esac
 }
-open_main() { # group, epic number
+open_main() { # group, epic number, option for a new conversation
   local group="$1" epic="$2" session id start
   session=$(session_of "$group")
+  local lead=(--model claude-opus-5-6 --effort medium)
   if ! tmux has-session -t "=$session" 2>/dev/null; then
     # Same group, same conversation, also after a restart.
     id=$(uuidgen --sha1 --namespace @url --name "tickets/$root/$group")
-    start=(claude --session-id "$id" --name "$session" "/tech-lead $epic")
-    if compgen -G "$HOME/.claude/projects/*/$id.jsonl" >/dev/null; then start=(claude --resume "$id"); fi
+    start=(claude "${lead[@]}" --session-id "$id" --name "$session" "/tech-lead $epic${3:+ $3}")
+    if compgen -G "$HOME/.claude/projects/*/$id.jsonl" >/dev/null; then start=(claude "${lead[@]}" --resume "$id"); fi
     tmux new-session -d -s "$session" -n agent -c "$root" bash -c '"$@"; exec "${SHELL:-bash}"' main "${start[@]}"
+    if [[ "$epic" =~ ^[0-9]+$ ]]; then "$(dirname "$self")/epic-strip" --open "$session" "$epic" || true; fi
   fi
   if [ -n "${TMUX:-}" ]; then exec tmux switch-client -t "=$session"; fi
   exec tmux attach-session -t "=$session"
 }
 new_epic() { # group (empty: ask for one)
-  local group="$1" epic title name
+  local group="$1" epic title name option=""
   clear; echo "Start a main agent for ${group:-a new epic} (leave empty to cancel)"
   read -rp "Epic number in BeCause: " epic
   epic=$(sed -E 's|.*/issues/([0-9]+).*|\1|; s/^#//' <<<"$epic")
@@ -259,10 +326,12 @@ new_epic() { # group (empty: ask for one)
     name=$(tr -s '[:space:]/' '-' <<<"$name" | sed 's/^-*//; s/-*$//')
     group="$epic${name:+-$name}"
   fi
-  read -rp "Enter to start /tech-lead $epic in $group, n to cancel: " REPLY
-  [ -z "$REPLY" ] || return 0
+  echo "Enter  start $group: it asks before every step"
+  echo "h      hand off: it asks everything once, then works alone up to draft PRs"
+  read -rp "Enter, h, or n to cancel: " REPLY
+  case "$REPLY" in "") ;; h|H) option=--hand-off ;; *) return 0 ;; esac
   set_group "main/$group" "$group $epic"
-  open_main "$group" "$epic"
+  open_main "$group" "$epic" "$option"
 }
 remove_main() { # group
   local answer session; session=$(session_of "$1")
@@ -330,6 +399,10 @@ create() { # group to suggest
 TICKETS_CACHE=$(mktemp); export TICKETS_CACHE; trap 'rm -f "$TICKETS_CACHE" "$TICKETS_CACHE.at"' EXIT
 open_row() { # opens one ticket and leaves
   cd "$root/$repo"; rm -f "$TICKETS_CACHE"
+  # tmux reads a dot in a name (becauseai.io) as a pane, unless a colon follows
+  if [[ "$repo" = *.* ]] && [ -n "${TMUX:-}" ] && tmux has-session -t "=$repo-$handle:" 2>/dev/null; then
+    exec tmux switch-client -t "=$repo-$handle:"
+  fi
   if [ "$state" = open ]; then exec workmux open "$handle"; fi
   exec workmux open "$handle" --continue
 }
@@ -348,14 +421,14 @@ while true; do
     --prompt ' / ' --ghost 'name, branch, #PR or "needs you"' --header "$summary" --footer ' ' --footer-border line \
     --highlight-line --pointer '▌' --marker '✓' --gutter ' ' \
     --color 'bg:-1,bg+:#313244,fg+:-1,gutter:-1,pointer:#cba6f7,marker:#a6e3a1,prompt:#cba6f7,footer-border:#45475a,ghost:#6c7086' \
-    --bind "start:hide-input+pos($at)+bg-transform:\"$self\" --prs" \
+    --bind "start:hide-input+pos($at)+bg-transform:\"$self\" --refresh" \
     --bind "focus,multi,load:transform-footer:\"$self\" --keys \$([ \"\$FZF_INPUT_STATE\" = hidden ] && echo normal || echo search) $bar" \
     --bind "change:reload-sync:\"$self\" --render" \
     --bind "load:+transform:\"$self\" --loaded" \
     --bind "resize:reload-sync:\"$self\" --render" \
     --bind "j:down,k:up,space:toggle+down,q:abort" \
-    --bind "h,left:transform:\"$self\" --fold left {1} {2}" \
-    --bind "l,right:transform:\"$self\" --fold right {1} {2}" \
+    --bind "h,left:transform:\"$self\" --fold left {1} {2} {3} {4}" \
+    --bind "l,right:transform:\"$self\" --fold right {1} {2} {3} {4}" \
     --bind "/:unbind($letters)+show-input+transform-footer:\"$self\" --keys search $bar" \
     --bind "esc:clear-query+transform:[ \"\$FZF_INPUT_STATE\" = hidden ] && echo abort || \"$self\" --leave '$letters' {1} {2} {3} {4}" \
     --bind "?:execute:\"$self\" --help" \
@@ -372,6 +445,10 @@ while true; do
     review) review; continue ;;
   esac
   [ "$kind" != E ] || continue
+  if [ "$kind" = P ] && [ "$key" = open ]; then
+    if grep -qxF -- "$group#$repo" "$folded"; then way=right; else way=left; fi
+    FZF_QUERY='' fold "$way" P "$group" "$repo" - >/dev/null; continue
+  fi
   case "$key" in
     group)
       rows=$(grep '^T' <<<"$rows") || { read -rsn1 -p "Select tickets for this, not a group. Press any key." _; continue; }
@@ -387,6 +464,7 @@ while true; do
       done <<<"$rows"; continue ;;
   esac
   if [ "$(wc -l <<<"$rows")" -gt 1 ]; then read -rsn1 -p "Select only one for this. Press any key." _; continue; fi
+  if [ "$kind" = P ]; then read -rsn1 -p "Select a ticket for this, not a part. Press any key." _; continue; fi
   if [ "$kind" = G ]; then
     if [ "$group" = - ]; then continue; fi
     if [ "$key" = remove ]; then
