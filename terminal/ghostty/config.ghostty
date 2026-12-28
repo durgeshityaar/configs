@@ -12,3 +12,5 @@ keybind = ctrl+shift+h=goto_split:left
 keybind = ctrl+shift+l=goto_split:right
 keybind = ctrl+shift+k=goto_split:up
 keybind = ctrl+shift+j=goto_split:down
+
+command = /home/linuxbrew/.linuxbrew/bin/nu
