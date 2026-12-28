@@ -18,7 +18,7 @@ git/            Git, SSH commit signing via 1Password
   gh/             GitHub CLI
   gh-dash/        gh-dash
 claude/         Claude Code
-  skills/         tech-lead (mine) and skills from mattpocock/skills (MIT)
+  skills/         tech-lead, be-issue, fe-issue, infra-issue (mine) and skills from mattpocock/skills (MIT)
   agents/         subagents, roles inspired by omerxx/dotfiles
 bin/            my own scripts (tickets picker, epic overview, git signing unlock)
 ```
