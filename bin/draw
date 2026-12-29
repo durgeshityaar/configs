@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Pictures from a Claude chat. Every chat keeps its own numbered pictures, listed in a small strip
+# above it; Enter opens one in a popup. Needs Ghostty or kitty, tmux with allow-passthrough on,
+# chafa, graphviz and ImageMagick.
+#   draw -t "Title" < graph.dot   draw a Graphviz graph, in one color for a dark terminal
+#   draw -t "Title" picture.png   add a picture (png, jpg, svg, webp) or a .dot file
+#   draw -r 2 < graph.dot        change picture 2; its last source is kept as 002.prev
+#   draw --list                   this chat's pictures and their files
+#   draw --strip                  go to this chat's strip, or close it from inside (Ctrl-a V)
+set -uo pipefail
+shopt -s nullglob
+self=$(realpath "$0")
+store="${DRAW_STORE:-${XDG_DATA_HOME:-$HOME/.local/share}/draw}"
+fail() { echo "draw: $1" >&2; exit 1; }
+
+number() { local f=${1##*/}; echo $((10#${f%.png})); }
+title() { cat "${1%.png}.title" 2>/dev/null || echo Picture; }
+graph() { # source, picture, dots per inch: one color, light text, thin gray lines, nothing filled
+  dot -Tpng -Gdpi="$3" -Gbgcolor=transparent -Gpad=0.15 -Gnodesep=0.35 -Granksep=0.5 -Gfontname=sans -Gfontsize=11 -Gfontcolor='#8b949e' -Gcolor='#30363d' -Gpenwidth=0.6 \
+    -Nshape=box -Nstyle=rounded -Nfontname=sans -Nfontsize=13 -Ncolor='#6e7681' -Npenwidth=0.7 -Nfontcolor='#e6edf3' -Nheight=0.36 -Nmargin='0.14,0.05' \
+    -Efontname=sans -Efontsize=10 -Ecolor='#6e7681' -Epenwidth=0.7 -Earrowsize=0.55 -Efontcolor='#8b949e' "$1" -o "$2"
+}
+key() { # one key press: a letter, or up, down, left, right, enter, esc; empty after a second
+  local k rest=""
+  IFS= read -rsn1 -t 1 k || return 1
+  if [ "$k" = $'\e' ]; then read -rsn2 -t 0.05 rest; fi
+  case "$k$rest" in
+    '') echo enter ;; $'\e') echo esc ;;
+    $'\e[A' | $'\eOA') echo up ;; $'\e[B' | $'\eOB') echo down ;;
+    $'\e[C' | $'\eOC') echo right ;; $'\e[D' | $'\eOD') echo left ;;
+    $'\e'*) ;; *) echo "$k" ;;
+  esac
+}
+hint() { # key, what it does, ...
+  while [ $# -gt 1 ]; do printf '\e[38;2;230;237;243m%s\e[38;2;139;148;158m %s   ' "$1" "$2"; shift 2; done; printf '\e[0m'
+}
+
+strip() { # folder: the list of pictures
+  local dir=$1 files list seen="" last="" cur=0 empty=0 now cols rows mode visible n want top i k mark text chat
+  printf '\e[?25l'
+  while :; do
+    files=("$dir"/*.png); n=${#files[@]}
+    if [ "$n" -eq 0 ]; then # a picture is being drawn again: wait up to two minutes
+      empty=$((empty + 1)); [ "$empty" -lt 120 ] || exit 0
+      seen=""; sleep 1; continue
+    fi
+    empty=0; list=$(stat -c '%n %Y' "${files[@]}" 2>/dev/null)
+    if [ "$list" != "$seen" ]; then # the new or changed one is chosen
+      seen=$list; cur=$(awk '$NF >= m { m = $NF; i = NR - 1 } END { print i }' <<<"$list")
+    fi
+    now=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_width} #{pane_height} #{pane_in_mode} #{pane_active}#{window_zoomed_flag}') || exit
+    read -r cols rows mode visible <<<"$now"
+    [ "$mode" = 0 ] || tmux send-keys -t "$TMUX_PANE" -X cancel
+    want=$(((n < 5 ? n : 5) + 1))
+    if [ "$rows" != "$want" ] && [ "${visible:1}" = 0 ] && [ "$last" != "$want $rows" ]; then
+      last="$want $rows"; tmux resize-pane -t "$TMUX_PANE" -y "$want"; continue
+    fi
+    if [ "$last" != "$cur $list $now" ]; then
+      printf '\e[H\e[2J\e[3J'
+      if [ "${visible:0:1}" = 1 ]; then hint '↑↓' choose enter open e edit d delete q close; else printf '\e[38;2;139;148;158mPictures · Ctrl-a V to choose\e[0m'; fi
+      # newest first
+      top=$((cur + rows / 2)); [ "$top" -lt $((rows - 2)) ] && top=$((rows - 2)); [ "$top" -lt $((n - 1)) ] || top=$((n - 1))
+      for ((i = top; i >= 0 && i > top - rows + 1; i--)); do
+        text=$(printf '%2d  %s' "$(number "${files[i]}")" "$(title "${files[i]}")"); mark='  '
+        if [ "$i" = "$cur" ] && [ "${visible:0:1}" = 1 ]; then mark='▸ '; printf '\n\e[1;38;2;230;237;243m'; else printf '\n\e[38;2;139;148;158m'; fi
+        printf '%s%s\e[0m' "$mark" "${text:0:cols-3}"
+      done
+      last="$cur $list $now"
+    fi
+    k=$(key) || continue
+    case "$k" in
+      q | esc) exit 0 ;;
+      up | k) [ "$cur" = $((n - 1)) ] || cur=$((cur + 1)) ;;
+      down | j) [ "$cur" = 0 ] || cur=$((cur - 1)) ;;
+      e) # starts the request in the chat, the user finishes it
+        chat=$(tmux display-message -p -t "$TMUX_PANE" '#{@draw_for}')
+        tmux send-keys -t "$chat" -l "Edit picture $(number "${files[cur]}") ($(title "${files[cur]}")): "
+        tmux select-pane -t "$chat" ;;
+      d)
+        printf '\e[H\e[2K\e[1;38;2;230;237;243mDelete %s?\e[0m  ' "$(number "${files[cur]}")  $(title "${files[cur]}")"; hint y yes 'any other key' no
+        until k=$(key); do :; done; last=""
+        [ "$k" = y ] || continue
+        rm -f -- "${files[cur]%.png}".{png,dot,title,prev} "$dir/check/last.png"
+        files=("$dir"/*.png); [ ${#files[@]} -gt 0 ] || exit 0
+        [ "$cur" -lt ${#files[@]} ] || cur=$((${#files[@]} - 1))
+        seen=$(stat -c '%n %Y' "${files[@]}") ;; # stay here instead of going to the newest
+      enter | [1-9])
+        if [ "$k" != enter ]; then for i in "${!files[@]}"; do [ "$(number "${files[i]}")" != "$k" ] || break; done; [ "$(number "${files[i]}")" = "$k" ] || continue; cur=$i; fi
+        tmux display-popup -t "$TMUX_PANE" -b rounded -w 92% -h 92% -E "$self" --view "$dir" "${files[cur]}" "$TMUX_PANE"
+        last="" ;;
+    esac
+  done
+}
+
+view() { # folder, picture, pane of the strip: runs in the popup
+  local dir=$1 img=$2 pane=$3 tty cw ch cols rows files i n src W H f fit zoom cx cy vw vh sw sh c r x y id old="" row k tmp line size
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  read -r tty cw ch < <(tmux display-message -p -t "$pane" '#{pane_tty} #{?client_cell_width,#{client_cell_width},10} #{?client_cell_height,#{client_cell_height},20}')
+  printf '\e[?25l'
+  forget() { [ -z "$old" ] || printf '\ePtmux;\e\e_Ga=d,d=I,q=2,i=%s\e\e\\\e\\' "$old" >"$tty"; }
+  while :; do
+    files=("$dir"/*.png); n=${#files[@]}; for i in "${!files[@]}"; do [ "${files[i]}" != "$img" ] || break; done
+    # graphs are drawn again with more dots, so they stay sharp when zoomed
+    src=$img; size=100
+    if [ -f "${img%.png}.dot" ] && graph "${img%.png}.dot" "$tmp/big.png" 540 2>/dev/null; then src=$tmp/big.png; size=25; fi
+    read -r W H < <(magick identify -format '%w %h\n' "${src}[0]")
+    zoom=100 cx=$((W / 2)) cy=$((H / 2))
+    while :; do
+      read -r rows cols < <(stty size)
+      vw=$((cols * cw)) vh=$(((rows - 3) * ch))
+      # f: screen dots per 10000 picture dots. Fits the popup, but at most 1.6 times the natural size
+      fit=$((vw * 10000 / W)); f=$((vh * 10000 / H)); [ "$f" -gt "$fit" ] || fit=$f; [ "$fit" -lt $((size * 160)) ] || fit=$((size * 160))
+      f=$((fit * zoom / 100))
+      sw=$((vw * 10000 / f)) sh=$((vh * 10000 / f)); [ "$sw" -lt "$W" ] || sw=$W; [ "$sh" -lt "$H" ] || sh=$H
+      [ "$cx" -ge $((sw / 2)) ] || cx=$((sw / 2)); [ "$cx" -le $((W - sw / 2)) ] || cx=$((W - sw / 2))
+      [ "$cy" -ge $((sh / 2)) ] || cy=$((sh / 2)); [ "$cy" -le $((H - sh / 2)) ] || cy=$((H - sh / 2))
+      x=$((cx - sw / 2)) y=$((cy - sh / 2)); [ "$x" -ge 0 ] || x=0; [ "$y" -ge 0 ] || y=0
+      c=$(((sw * f / 10000 + cw - 1) / cw)) r=$(((sh * f / 10000 + ch - 1) / ch)); [ "$c" -le "$cols" ] || c=$cols; [ "$r" -le $((rows - 3)) ] || r=$((rows - 3))
+      magick "${src}[0]" -crop "${sw}x$sh+$x+$y" +repage -resize "$((sw * f / 10000))x$((sh * f / 10000))!" -define png:compression-level=1 "$tmp/part.png"
+      chafa -f kitty --passthrough tmux --probe off --animate off --scale max --font-ratio "$cw/$ch" -s "${c}x$r" "$tmp/part.png" </dev/null >"$tmp/out"
+      # tmux blocks pictures in a popup, but not the characters that mark their place: the picture
+      # itself goes through the strip's pane
+      LC_ALL=C sed -z 's/\x1b\[38;5;.*//' "$tmp/out" >"$tmp/data"
+      tail -c "+$(($(stat -c %s "$tmp/data") + 1))" "$tmp/out" >"$tmp/place"
+      id=$(LC_ALL=C grep -aom1 '38;5;[0-9]*' "$tmp/place" | head -1); id=${id##*;}
+      cat "$tmp/data" >"$tty"
+      printf '\e[H\e[2J\e[1;38;2;230;237;243m %s  %s\e[0m\e[38;2;139;148;158m   %s%%\e[0m' "$(number "$img")" "$(title "$img")" "$zoom"
+      row=$((2 + (rows - 3 - r) / 2))
+      while IFS= read -r line; do printf '\e[%d;%dH%s' "$row" $(((cols - c) / 2 + 1)) "$line"; row=$((row + 1)); done <"$tmp/place"
+      printf '\e[?25l\e[%d;2H' "$rows"; hint '+ -' zoom '←↑↓→' move 0 fit 'n p' 'next, previous' q close
+      forget; old=$id
+      while :; do
+        k=$(key) || { [ "$(stty size)" = "$rows $cols" ] && continue; break; }
+        case "$k" in
+          + | =) [ "$zoom" -ge 800 ] && continue; zoom=$((zoom * 140 / 100)) ;;
+          - | _) [ "$zoom" -le 100 ] && continue; zoom=$((zoom * 100 / 140)); [ "$zoom" -ge 105 ] || zoom=100 ;;
+          0) zoom=100 cx=$((W / 2)) cy=$((H / 2)) ;;
+          left | h) cx=$((cx - sw / 4)) ;; right | l) cx=$((cx + sw / 4)) ;;
+          up | k) cy=$((cy - sh / 4)) ;; down | j) cy=$((cy + sh / 4)) ;;
+          n) [ "$i" -lt $((n - 1)) ] || continue; img=${files[i + 1]}; break 2 ;;
+          p) [ "$i" -gt 0 ] || continue; img=${files[i - 1]}; break 2 ;;
+          q | esc | enter) forget; exit 0 ;;
+          *) continue ;;
+        esac
+        break
+      done
+    done
+  done
+}
+
+open_strip() { # folder
+  local pane
+  pane=$(tmux split-window -d -v -b -l 2 -t "$TMUX_PANE" -P -F '#{pane_id}' "$self" --show-strip "$1") || fail "no room for the strip"
+  tmux set-option -p -t "$pane" @draw_for "$TMUX_PANE"
+}
+strip_of() { tmux list-panes -t "$TMUX_PANE" -F '#{pane_id} #{@draw_for}' | awk -v p="$TMUX_PANE" '$2 == p || ($1 == p && $2) {print $1; exit}'; }
+
+case "${1:-}" in
+  --show-strip) strip "$2" ;;
+  --view) view "$2" "$3" "$4" ;;
+esac
+[ -n "${TMUX_PANE:-}" ] || fail "run this inside tmux"
+
+if [ "${1:-}" = --strip ]; then
+  pane=$(strip_of)
+  if [ "$pane" = "$TMUX_PANE" ]; then exec tmux kill-pane -t "$pane"; fi
+  if [ -z "$pane" ]; then
+    dir=$(tmux display-message -p -t "$TMUX_PANE" '#{@draw_dir}')
+    if [ ! -d "$dir" ]; then # tmux was restarted: the newest pictures drawn in this folder
+      here=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_current_path}')
+      dir=$(grep -lxF -- "$here" "$store"/*/folder /dev/null 2>/dev/null | xargs -r ls -t | head -1); dir=${dir%/folder}
+    fi
+    [ -n "$dir" ] || { tmux display-message "No pictures from this chat yet."; exit 0; }
+    open_strip "$dir"; pane=$(strip_of)
+  fi
+  exec tmux select-pane -t "$pane"
+fi
+
+dir="$store/${CLAUDE_CODE_SESSION_ID:-pane-${TMUX_PANE#%}}"
+if [ "${1:-}" = --list ]; then
+  have=("$dir"/*.png); [ ${#have[@]} -gt 0 ] || { echo "No pictures yet."; exit 0; }
+  for img in "${have[@]}"; do src=${img%.png}.dot; [ -f "$src" ] || src=$img; echo "$(number "$img")  $(title "$img")  $src"; done; exit 0
+fi
+
+title="" replace="" force=""
+while :; do
+  case "${1:-}" in
+    -t) title=${2:-}; shift 2 || fail "-t needs a title" ;;
+    -r) replace=${2:-}; shift 2 || fail "-r needs a number"; [[ $replace =~ ^[0-9]+$ ]] || fail "-r needs a number" ;;
+    -f) force=1; shift ;;
+    *) break ;;
+  esac
+done
+for tool in chafa dot magick; do command -v "$tool" >/dev/null || fail "$tool is not installed"; done
+[ "$(tmux show-options -gv allow-passthrough)" != off ] || fail "tmux blocks pictures: set -g allow-passthrough on"
+mkdir -p "$dir"
+have=("$dir"/*.png); n=1; [ ${#have[@]} -eq 0 ] || n=$(($(number "${have[-1]}") + 1))
+[ -z "$replace" ] || n=$((10#$replace))
+base="$dir/$(printf '%03d' "$n")"
+[ -z "$replace" ] || [ -f "$base.png" ] || fail "there is no picture $n, see draw --list"
+[ -n "$title" ] || title=$(title "$base.png")
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+src=${1:--}; [ "$src" != - ] || { src=$tmp/in.dot; cat >"$src"; }
+[ -f "$src" ] || fail "no such file: $src"
+scale=1
+case "$src" in
+  *.dot | *.gv)
+    scale=2
+    graph "$src" "$tmp/out.png" 270 || fail "Graphviz could not draw this"
+    read -r boxes words long < <(dot -Tjson "$src" | jq -r '[.objects[]? | select(.name | startswith("cluster") | not) | (.label // "" | if . == "\\N" then "" else . end)] as $b
+      | "\($b | length) \([.edges[]? | select((.label // "") != "")] | length) \([$b[] | select(length > 20 or test("\\\\n|\n"))] | length)"')
+    noise=""
+    [ "${boxes:-0}" -le 6 ] || noise+=" $boxes boxes (at most 6)."
+    [ "${words:-0}" -le 2 ] || noise+=" $words labels on arrows (at most 2)."
+    [ "${long:-0}" -eq 0 ] || noise+=" $long long labels (one line, at most 20 characters)."
+    ! grep -qiE '(fill|font)?color *=' "$src" || noise+=" Colors set (one color only)."
+    ! grep -q 'cluster' "$src" || noise+=" A frame around boxes (only if the border is the answer)."
+    [ -z "$noise" ] || [ -n "$force" ] || fail "not saved, too full:$noise Draw a simpler one, or keep it with -f when the picture would be wrong without this."
+    [ ! -f "$base.dot" ] || [ "$src" -ef "$base.dot" ] || cp "$base.dot" "$base.prev"
+    [ "$src" -ef "$base.dot" ] || cp "$src" "$base.dot" ;;
+  *) magick "${src}[0]" "png:$tmp/out.png" || fail "not a picture: $src"
+    [ ! -f "$base.dot" ] || mv "$base.dot" "$base.prev" ;;
+esac
+printf '%s\n' "$title" >"$base.title"
+tmux display-message -p -t "$TMUX_PANE" '#{pane_current_path}' >"$dir/folder"
+mkdir -p "$dir/check"; magick "$tmp/out.png" -background '#0d1117' -flatten "$dir/check/last.png" # readable outside the terminal
+mv "$tmp/out.png" "$base.png"
+tmux set-option -p -t "$TMUX_PANE" @draw_dir "$dir"
+[ -n "$(strip_of)" ] || open_strip "$dir"
+
+read -r cols rows cw ch < <(tmux display-message -p -t "$TMUX_PANE" '#{window_width} #{window_height} #{?client_cell_width,#{client_cell_width},10} #{?client_cell_height,#{client_cell_height},20}')
+magick identify -format '%w %h\n' "$base.png" | awk -v s="$scale" -v W="$((cols * cw * 9 / 10))" -v H="$(((rows - 4) * ch * 9 / 10))" -v out="$dir/check/last.png" -v n="$n" '{
+  w = $1 / s; h = $2 / s; f = 1; if (W / w < f) f = W / w; if (H / h < f) f = H / h
+  printf "Picture %d is in the strip. Its popup shows it at %d%% of its size (%dx%d in %dx%d pixels). To check it: %s\n", n, f * 100, w, h, W, H, out }'
