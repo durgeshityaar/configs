@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Claude beside the tuicr diff, to explain a pull request commit by commit and add draft comments (Ctrl-a A).
+# Press it again to move between the diff and Claude. It can't edit files, push or post.
+set -uo pipefail
+[ -n "${TMUX_PANE:-}" ] || { echo "Run this inside tmux."; exit 1; }
+say() { tmux display-message "$1"; exit 0; }
+
+diff=$(tmux list-panes -s -t "$TMUX_PANE" -F '#{pane_id} #{pane_current_command}' | awk '$2 == "tuicr" {print $1; exit}')
+[ -n "$diff" ] || say "No tuicr in this session. Open a review first (Ctrl-a T, then p)."
+agent=$(tmux list-panes -t "$diff" -F '#{pane_id} #{@review_agent}' | awk '$2 == 1 {print $1; exit}')
+
+if [ -z "$agent" ]; then
+  claude=$(command -v claude || echo "$HOME/.local/bin/claude")
+  agent=$(tmux split-window -d -h -l 45% -t "$diff" -c "$(tmux display-message -p -t "$diff" '#{pane_current_path}')" -P -F '#{pane_id}' \
+    "$claude" "/explain-pr $diff" --disallowedTools \
+    "Edit,Write,NotebookEdit,Bash(git push:*),Bash(git commit:*),Bash(gh pr review:*),Bash(gh pr comment:*),Bash(gh pr merge:*),Bash(gh pr edit:*),Bash(tuicr review clear:*),Bash(tuicr review clearc:*),Bash(tuicr review rm:*)") || say "Could not open Claude."
+  tmux set-option -p -t "$agent" @review_agent 1
+elif [ "$TMUX_PANE" = "$agent" ]; then
+  agent=$diff
+fi
+tmux select-window -t "$agent"
+tmux select-pane -t "$agent"
