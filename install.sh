@@ -43,7 +43,11 @@ link common/git/gh/config.yml "$c/gh/config.yml"
 link common/claude/agents "$HOME/.claude/agents"
 for f in "$os"/tmux/os.conf "$os"/terminal/ghostty/os.conf; do link "$f" "$repo/common/${f#*/}"; done
 for d in common "$os"; do
-  for s in "$d"/claude/skills/*/; do s=${s%/}; link "$s" "$HOME/.claude/skills/${s##*/}"; done
+  for s in "$d"/claude/skills/*/; do
+    s=${s%/}; to="$HOME/.claude/skills/${s##*/}"
+    if [ -L "$to" ] && [[ "$(readlink "$to")" != "$repo"/* ]]; then echo "keep    $to"; continue; fi # from another skill installer
+    link "$s" "$to"
+  done
   for s in "$d"/bin/*; do link "$s" "$HOME/.local/bin/${s##*/}"; done
 done
 
@@ -53,7 +57,7 @@ if [ "$os" = linux ]; then
   link linux/shell/bash/bash_profile "$HOME/.bash_profile"
 else
   link common/shell/nushell "$HOME/Library/Application Support/nushell"
-  for f in zshrc zprofile zshenv; do copy "mac/shell/zsh/$f" "$HOME/.$f"; done
+  [ -n "${ZDOTDIR:-}" ] || for f in zshrc zprofile zshenv; do copy "mac/shell/zsh/$f" "$HOME/.$f"; done
 fi
 
 copy common/git/gitconfig "$HOME/.gitconfig"

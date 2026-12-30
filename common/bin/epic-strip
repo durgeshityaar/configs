@@ -6,6 +6,8 @@
 #   epic-strip --open SESSION EPIC   used by the tickets picker
 #   epic-strip --show EPIC           what runs inside the pane
 set -uo pipefail
+# the awk of macOS counts bytes, not characters
+if command -v gawk >/dev/null; then awk() { gawk "$@"; }; fi
 self=$(realpath "$0")
 groups="${TICKETS_GROUPS:-$HOME/.config/tickets/groups}"
 

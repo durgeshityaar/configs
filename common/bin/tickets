@@ -4,6 +4,8 @@
 # An epic is a group with a main agent: a Claude that runs /tech-lead in its own tmux session.
 # Press ? in the picker for all keys.
 set -euo pipefail
+# the awk of macOS counts bytes, not characters
+if command -v gawk >/dev/null; then awk() { gawk "$@"; }; fi
 root="${TICKETS_ROOT:-$HOME/code/work/BeCause}"
 with_tickets="" without_tickets="" # every git repo in the folder, the ones with worktrees first
 for dir in "$root"/*/.git; do
