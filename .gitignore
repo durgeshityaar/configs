@@ -1,5 +1,7 @@
-tmux/plugins/
-nvim/lazy-lock.json.bak
-shell/nushell/history.txt
-git/gh/hosts.yml
+common/tmux/plugins/
+common/tmux/os.conf
+common/terminal/ghostty/os.conf
+common/nvim/lazy-lock.json.bak
+common/shell/nushell/history.txt
+common/git/gh/hosts.yml
 .DS_Store

@@ -56,7 +56,7 @@ ask_github() { # own cache, so the picker keeps its list
 }
 render() { # columns, lines that fit; prints every line with a mark: = fixed, y needs you, w in work, - other
   local age title finished idle=0
-  age=$((($(date +%s) - $(stat -c %Y "$notes")) / 60))
+  age=$((($(date +%s) - $(stat -c %Y "$notes" 2>/dev/null || stat -f %m "$notes")) / 60))
   title=$(cat "$parts.title" 2>/dev/null) || title=$(sed -n '1s/^# *Epic *[0-9]*: *//p' "$notes")
   finished=$(awk '/^## / { on = /^## Finished tickets/ } on && /^[|-]/ && match($0, /[0-9][0-9][0-9]+/) { printf "%s ", substr($0, RSTART, RLENGTH) }' "$notes")
   if grep -q 'working$' "$agents"; then busy=$SECONDS; elif [ $((SECONDS - busy)) -ge 60 ]; then idle=1; fi

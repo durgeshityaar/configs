@@ -92,8 +92,12 @@ $env.NU_PLUGIN_DIRS = [
 # An alternate way to add entries to $env.PATH is to use the custom command `path add`
 # which is built into the nushell stdlib:
 use std "path add"
-path add "/home/linuxbrew/.linuxbrew/bin"
-path add "/home/linuxbrew/.linuxbrew/sbin"
+for dir in ["/home/linuxbrew/.linuxbrew" "/opt/homebrew"] {
+    if ($dir | path exists) {
+        path add ($dir | path join "bin")
+        path add ($dir | path join "sbin")
+    }
+}
 path add ($env.HOME | path join ".turso")
 path add ($env.HOME | path join ".local/bin")
 path add ($env.HOME | path join "google-cloud-sdk/bin")
