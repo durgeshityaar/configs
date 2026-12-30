@@ -1,5 +1,10 @@
 # .bashrc
 
+if [[ $- == *i* && -z ${NU_FROM_BASH-} && -x /home/linuxbrew/.linuxbrew/bin/nu ]]; then
+    export NU_FROM_BASH=1
+    exec /home/linuxbrew/.linuxbrew/bin/nu
+fi
+
 [[ $- == *i* ]] && source ~/.local/share/blesh/ble.sh --noattach
 
 # Source global definitions

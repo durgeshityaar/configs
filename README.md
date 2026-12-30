@@ -20,6 +20,8 @@ git/            Git, SSH commit signing via 1Password
 claude/         Claude Code
   skills/         tech-lead, be-issue, fe-issue, infra-issue, explain-pr, draw (mine) and skills from mattpocock/skills (MIT)
   agents/         subagents, roles inspired by omerxx/dotfiles
+  CLAUDE.md       my rules for every project
+  keybindings.json
 bin/            my own scripts (tickets picker, epic overview, review agent, pictures beside the chat, git signing unlock)
 ```
 
@@ -40,6 +42,7 @@ bin/            my own scripts (tickets picker, epic overview, review agent, pic
 | `git/gh-dash/` | `~/.config/gh-dash/` |
 | `claude/skills/*` | `~/.claude/skills/` |
 | `claude/agents/` | `~/.claude/agents/` |
+| `claude/CLAUDE.md`, `keybindings.json` | `~/.claude/` |
 | `bin/` scripts | `~/.local/bin/` |
 
 ## Setup
@@ -63,6 +66,7 @@ ln -sfn "$PWD/git/gh-dash" ~/.config/gh-dash
 ln -sf "$PWD/git/gh/config.yml" ~/.config/gh/config.yml
 for s in claude/skills/*; do ln -sfn "$PWD/$s" ~/.claude/skills/$(basename "$s"); done
 ln -sfn "$PWD/claude/agents" ~/.claude/agents
+cp -n claude/CLAUDE.md claude/keybindings.json ~/.claude/
 for s in tickets epic-strip review-agent draw git-signing-unlock; do ln -sf "$PWD/bin/$s" ~/.local/bin/$s; done
 cp git/gitconfig ~/.gitconfig
 cp git/ignore git/allowed_signers ~/.config/git/
